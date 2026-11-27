@@ -1,0 +1,12 @@
+{
+  "name": "gujarat-police-academy-payment-functions",
+  "description": "Server-verified Razorpay order creation, signature verification, and webhook handler for Gujarat Police Academy",
+  "engines": {
+    "node": "20"
+  },
+  "main": "index.js",
+  "dependencies": {
+    "firebase-admin": "^12.7.0",
+    "firebase-functions": "^6.1.1"
+  }
+}

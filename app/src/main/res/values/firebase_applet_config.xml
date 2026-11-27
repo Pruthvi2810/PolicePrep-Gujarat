@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-policepr-c7877982-ef80-4298-b038-f0fda2cd6661</string>
+    <string name="recaptcha_site_key" translatable="false">6LcMSTUuAAAAAMYfAQtk8JjuDAIjnI4lf_q-e5kx</string>
+</resources>

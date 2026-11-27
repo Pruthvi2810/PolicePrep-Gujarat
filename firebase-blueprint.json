@@ -1,0 +1,324 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public academy profile and performance summary for a student (PII isolated in private subcollection).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the user." },
+        "username": { "type": "string", "description": "Public display handle (no PII)." },
+        "photoUrl": { "type": "string", "description": "Optional HTTPS profile picture URL." },
+        "targetExam": { "type": "string", "enum": ["PSI", "LRD", "JAIL_SEPOY", "GPSC", "GSSSB"] },
+        "applyJob": { "type": "string", "enum": ["LRD", "PSI", "BOTH"] },
+        "district": { "type": "string", "description": "Gujarat district name." },
+        "language": { "type": "string", "enum": ["en", "gu", "hi"] },
+        "role": { "type": "string", "enum": ["free_user", "premium_user", "moderator", "admin", "super_admin"] },
+        "subscriptionTier": { "type": "string", "enum": ["free", "monthly", "quarterly", "half_yearly", "yearly"] },
+        "totalTests": { "type": "integer" },
+        "avgScore": { "type": "number" },
+        "highestScore": { "type": "number" },
+        "accuracyPercent": { "type": "number" },
+        "dailyGoalMinutes": { "type": "integer" },
+        "todayStudyMinutes": { "type": "integer" },
+        "aiQueriesToday": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Must be FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Must be FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "username", "targetExam", "district", "language", "role", "subscriptionTier", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document under /users/{userId}/private/info.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "fullName": { "type": "string" },
+        "email": { "type": "string" },
+        "mobileNumber": { "type": "string" },
+        "dob": { "type": "string" },
+        "gender": { "type": "string", "enum": ["Male", "Female", "Other", "Unspecified"] },
+        "reservationCategory": { "type": "string", "enum": ["GENERAL", "EWS", "OBC", "SC", "ST", "EX_ARMY", "Unspecified"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "fullName", "createdAt", "updatedAt"]
+    },
+    "TestAttempt": {
+      "title": "TestAttempt",
+      "description": "Student test attempt and evaluated result under /users/{userId}/test_attempts/{attemptId}.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "testId": { "type": "string" },
+        "testTitle": { "type": "string" },
+        "category": { "type": "string", "enum": ["DEMO", "TOPIC", "SUBJECT", "FULL_MOCK", "PYQ"] },
+        "subject": { "type": "string" },
+        "totalMarks": { "type": "number" },
+        "obtainedMarks": { "type": "number" },
+        "correctCount": { "type": "integer" },
+        "incorrectCount": { "type": "integer" },
+        "unattemptedCount": { "type": "integer" },
+        "accuracyPercent": { "type": "number" },
+        "timeConsumedSec": { "type": "integer" },
+        "status": { "type": "string", "enum": ["in_progress", "completed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "testId", "testTitle", "category", "subject", "totalMarks", "obtainedMarks", "correctCount", "incorrectCount", "unattemptedCount", "accuracyPercent", "timeConsumedSec", "status", "createdAt", "updatedAt"]
+    },
+    "FitnessLog": {
+      "title": "FitnessLog",
+      "description": "Physical preparation log under /users/{userId}/fitness_logs/{logId}.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "activityType": { "type": "string", "enum": ["running", "long_jump", "high_jump", "strength"] },
+        "distanceMeters": { "type": "integer" },
+        "durationSeconds": { "type": "integer" },
+        "paceSecPerKm": { "type": "integer" },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "activityType", "distanceMeters", "durationSeconds", "paceSecPerKm", "createdAt", "updatedAt"]
+    },
+    "AiConversation": {
+      "title": "AiConversation",
+      "description": "Saved Gemini AI doubt solver entry under /users/{userId}/ai_conversations/{convId}.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "subject": { "type": "string" },
+        "questionText": { "type": "string" },
+        "answerText": { "type": "string" },
+        "language": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "subject", "questionText", "answerText", "language", "createdAt", "updatedAt"]
+    },
+    "SyllabusProgress": {
+      "title": "SyllabusProgress",
+      "description": "Topic completion and bookmark state under /users/{userId}/syllabus_progress/{topicId}.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "topicId": { "type": "string" },
+        "examId": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "completed": { "type": "boolean" },
+        "bookmarked": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "topicId", "examId", "subjectId", "completed", "bookmarked", "createdAt", "updatedAt"]
+    },
+    "ExamTest": {
+      "title": "ExamTest",
+      "description": "Online examination test definition managed by Admins.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "titleGu": { "type": "string" },
+        "category": { "type": "string", "enum": ["DEMO", "TOPIC", "SUBJECT", "FULL_MOCK", "PYQ"] },
+        "examType": { "type": "string", "enum": ["PSI", "LRD", "JAIL_SEPOY", "GPSC", "GSSSB"] },
+        "subject": { "type": "string" },
+        "difficulty": { "type": "string", "enum": ["Easy", "Medium", "Hard"] },
+        "durationMinutes": { "type": "integer" },
+        "totalMarks": { "type": "number" },
+        "negativeMarking": { "type": "number" },
+        "premium": { "type": "boolean" },
+        "published": { "type": "boolean" },
+        "questionCount": { "type": "integer" },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "category", "examType", "subject", "difficulty", "durationMinutes", "totalMarks", "negativeMarking", "premium", "published", "questionCount", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ExamQuestion": {
+      "title": "ExamQuestion",
+      "description": "Bilingual MCQ question document under /tests/{testId}/questions/{questionId}.",
+      "type": "object",
+      "properties": {
+        "testId": { "type": "string" },
+        "orderIndex": { "type": "integer" },
+        "subject": { "type": "string" },
+        "topic": { "type": "string" },
+        "questionEn": { "type": "string" },
+        "questionGu": { "type": "string" },
+        "optionsEn": { "type": "array", "items": { "type": "string" } },
+        "optionsGu": { "type": "array", "items": { "type": "string" } },
+        "correctIndices": { "type": "array", "items": { "type": "integer" } },
+        "multiSelect": { "type": "boolean" },
+        "explanationEn": { "type": "string" },
+        "explanationGu": { "type": "string" },
+        "published": { "type": "boolean" },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["testId", "orderIndex", "subject", "questionEn", "optionsEn", "optionsGu", "correctIndices", "multiSelect", "published", "createdBy", "createdAt", "updatedAt"]
+    },
+    "CommunityMessage": {
+      "title": "CommunityMessage",
+      "description": "Public student discussion message displaying username only (no PII, no links).",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string" },
+        "authorId": { "type": "string" },
+        "authorUsername": { "type": "string" },
+        "text": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "flagged", "removed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "authorId", "authorUsername", "text", "status", "createdAt", "updatedAt"]
+    },
+    "ModerationReport": {
+      "title": "ModerationReport",
+      "description": "Report filed by a student against an inappropriate message.",
+      "type": "object",
+      "properties": {
+        "reporterId": { "type": "string" },
+        "roomId": { "type": "string" },
+        "messageId": { "type": "string" },
+        "reason": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "reviewed", "dismissed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterId", "roomId", "messageId", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Practice ranking entry displaying username and district only.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "username": { "type": "string" },
+        "district": { "type": "string" },
+        "examType": { "type": "string", "enum": ["PSI", "LRD", "JAIL_SEPOY", "GPSC", "GSSSB"] },
+        "testId": { "type": "string" },
+        "testTitle": { "type": "string" },
+        "score": { "type": "number" },
+        "accuracyPercent": { "type": "number" },
+        "timeConsumedSec": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "district", "examType", "testId", "testTitle", "score", "accuracyPercent", "timeConsumedSec", "createdAt", "updatedAt"]
+    },
+    "RecruitmentNotice": {
+      "title": "RecruitmentNotice",
+      "description": "Gujarat recruitment update managed by Admins.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "department": { "type": "string" },
+        "advtNo": { "type": "string" },
+        "examType": { "type": "string" },
+        "lastDate": { "type": "string" },
+        "vacancies": { "type": "string" },
+        "eligibility": { "type": "string" },
+        "officialUrl": { "type": "string" },
+        "officialSource": { "type": "boolean" },
+        "published": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "department", "advtNo", "examType", "lastDate", "vacancies", "eligibility", "officialUrl", "officialSource", "published", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable administrative audit trail.",
+      "type": "object",
+      "properties": {
+        "actorId": { "type": "string" },
+        "actorEmail": { "type": "string" },
+        "action": { "type": "string" },
+        "targetId": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorId", "actorEmail", "action", "targetId", "details", "createdAt"]
+    },
+    "PaymentOrder": {
+      "title": "PaymentOrder",
+      "description": "Razorpay subscription payment order & server-verification status under /users/{userId}/payment_orders/{orderId}.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "planId": { "type": "string", "enum": ["monthly", "quarterly", "half_yearly", "yearly"] },
+        "planTitle": { "type": "string" },
+        "amountInr": { "type": "integer" },
+        "currency": { "type": "string", "enum": ["INR"] },
+        "provider": { "type": "string", "enum": ["razorpay"] },
+        "razorpayOrderId": { "type": "string" },
+        "razorpayPaymentId": { "type": "string" },
+        "status": { "type": "string", "enum": ["created", "pending_verification", "verified", "failed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "planId", "planTitle", "amountInr", "currency", "provider", "razorpayOrderId", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Student public academy profile and aggregate metrics."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Owner-only PII profile fields."
+    },
+    "/users/{userId}/test_attempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/TestAttempt" },
+      "description": "Student test attempts and scores."
+    },
+    "/users/{userId}/fitness_logs/{logId}": {
+      "schema": { "$ref": "#/entities/FitnessLog" },
+      "description": "Student physical fitness and running tracker logs."
+    },
+    "/users/{userId}/ai_conversations/{convId}": {
+      "schema": { "$ref": "#/entities/AiConversation" },
+      "description": "Saved Gemini AI doubt solver interactions."
+    },
+    "/users/{userId}/syllabus_progress/{topicId}": {
+      "schema": { "$ref": "#/entities/SyllabusProgress" },
+      "description": "Topic completion and bookmark progress."
+    },
+    "/users/{userId}/payment_orders/{orderId}": {
+      "schema": { "$ref": "#/entities/PaymentOrder" },
+      "description": "Razorpay subscription orders and server verification state."
+    },
+    "/tests/{testId}": {
+      "schema": { "$ref": "#/entities/ExamTest" },
+      "description": "Exam test catalog."
+    },
+    "/tests/{testId}/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/ExamQuestion" },
+      "description": "Questions belonging to an exam test."
+    },
+    "/community_rooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/CommunityMessage" },
+      "description": "Room-scoped community discussion messages."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/ModerationReport" },
+      "description": "Moderation reports for community messages."
+    },
+    "/leaderboard/{entryId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Practice exam leaderboard entries."
+    },
+    "/recruitments/{recruitmentId}": {
+      "schema": { "$ref": "#/entities/RecruitmentNotice" },
+      "description": "Gujarat Police and government recruitment notifications."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable administrative audit logs."
+    }
+  }
+}

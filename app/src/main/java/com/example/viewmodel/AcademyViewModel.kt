@@ -1,0 +1,1177 @@
+package com.example.viewmodel
+
+import android.app.Activity
+import android.graphics.Bitmap
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.core.AppLanguage
+import com.example.core.AppPreferences
+import com.example.core.LocalAccountProfile
+import com.example.core.ThemeMode
+import com.example.core.UserPrefsState
+import com.example.data.AcademyRepository
+import com.example.data.AiSolverRepository
+import com.example.data.PaymentCallbackBridge
+import com.example.data.PaymentRepository
+import com.example.data.RazorpayCheckoutOutcome
+import com.example.data.SeedCatalog
+import com.example.model.AdminAuthState
+import com.example.model.AdminPrivilegeCheck
+import com.example.model.AiConversation
+import com.example.model.AuditLog
+import com.example.model.CommunityMessage
+import com.example.model.ExamTestBundle
+import com.example.model.ExamTestRecord
+import com.example.model.FitnessLog
+import com.example.model.LeaderboardEntry
+import com.example.model.ModerationReport
+import com.example.model.PaymentOrder
+import com.example.model.RecruitmentNotice
+import com.example.model.SubscriptionPlan
+import com.example.model.SyllabusProgress
+import com.example.model.TestAttempt
+import com.example.model.UserPrivateInfo
+import com.example.model.UserProfile
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+private const val TAG = "AcademyVM"
+private const val STOP_TIMEOUT_MS = 5000L
+private const val GUEST_MAX_AI_QUERIES = 2L
+
+sealed interface UiState<out T> {
+    data object Loading : UiState<Nothing>
+    data class Success<T>(val data: T) : UiState<T>
+    data class Error(val message: String) : UiState<Nothing>
+}
+
+sealed interface AiStreamState {
+    data object Idle : AiStreamState
+    data object Loading : AiStreamState
+    data class Streaming(val text: String) : AiStreamState
+    data class Success(val text: String) : AiStreamState
+    data class Error(val message: String) : AiStreamState
+}
+
+data class ActiveExamSession(
+    val bundle: ExamTestBundle,
+    val currentQuestionIndex: Int = 0,
+    val selectedAnswers: Map<String, Set<Int>> = emptyMap(),
+    val markedForReview: Set<String> = emptySet(),
+    val remainingSeconds: Long = 0L,
+    val totalDurationSeconds: Long = 0L,
+    val isSubmitting: Boolean = false
+)
+
+data class ExamResultSummary(
+    val bundle: ExamTestBundle,
+    val attempt: TestAttempt,
+    val selectedAnswers: Map<String, Set<Int>>,
+    val subjectBreakdown: Map<String, Pair<Int, Int>>,
+    val negativeDeduction: Double,
+    val autoSubmitted: Boolean = false
+)
+
+sealed interface CheckoutUiState {
+    data object Idle : CheckoutUiState
+    data class CreatingOrder(val plan: SubscriptionPlan) : CheckoutUiState
+    data class AwaitingPayment(val plan: SubscriptionPlan, val orderId: String) : CheckoutUiState
+    data object VerifyingPayment : CheckoutUiState
+    data class Success(val planTitle: String, val paymentId: String) : CheckoutUiState
+    data class Error(val message: String) : CheckoutUiState
+    data class ConfigurationRequired(val plan: SubscriptionPlan) : CheckoutUiState
+}
+
+class AcademyViewModel(
+    private val repository: AcademyRepository?,
+    private val aiRepository: AiSolverRepository,
+    private val prefs: AppPreferences,
+    val currentUserId: String?,
+    val currentUserEmail: String,
+    val currentUserDisplayName: String,
+    val currentUserPhotoUrl: String = "",
+    private val initialLocalAccount: LocalAccountProfile? = null,
+    private val paymentRepository: PaymentRepository = PaymentRepository()
+) : ViewModel() {
+
+    val isLocalAccountMode: Boolean
+        get() = (currentUserId == null || repository == null) && (initialLocalAccount?.isActive == true)
+
+    val isGuestMode: Boolean
+        get() = (currentUserId == null || repository == null) && !isLocalAccountMode
+
+    private fun <T> unwrapFirestoreErrors(flow: kotlinx.coroutines.flow.Flow<T>, label: String): StateFlow<UiState<T>> =
+        flow.map<T, UiState<T>> { UiState.Success(it) }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val rootError = firestoreError ?: error
+                Log.w(TAG, "Error observing $label", rootError)
+                emit(UiState.Error(rootError.message ?: "Failed to load $label"))
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = UiState.Loading
+            )
+
+    val prefsState: StateFlow<UserPrefsState> = prefs.prefsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+        initialValue = UserPrefsState()
+    )
+
+    // In-memory / DataStore-backed local states used when in Guest Mode or Manual Local Account Mode (zero Firestore access)
+    private val _guestProfile = MutableStateFlow<UiState<UserProfile?>>(
+        UiState.Success(
+            UserProfile(
+                userId = if (initialLocalAccount?.isActive == true) "local_${initialLocalAccount.username}" else "guest_local",
+                username = initialLocalAccount?.takeIf { it.isActive }?.username?.ifBlank { "Cadet" } ?: "Guest Cadet",
+                targetExam = initialLocalAccount?.takeIf { it.isActive }?.targetExam?.ifBlank { "PSI" } ?: "PSI",
+                applyJob = initialLocalAccount?.takeIf { it.isActive }?.applyJob?.ifBlank { "PSI" } ?: "PSI",
+                district = initialLocalAccount?.takeIf { it.isActive }?.district?.ifBlank { "Gandhinagar" } ?: "Gandhinagar",
+                language = "en",
+                role = if (initialLocalAccount?.isActive == true) "local_cadet" else "guest",
+                subscriptionTier = "free",
+                dailyGoalMinutes = 60L,
+                todayStudyMinutes = 15L,
+                aiQueriesToday = 0L
+            )
+        )
+    )
+    private val _guestPrivateInfo = MutableStateFlow<UiState<UserPrivateInfo?>>(
+        UiState.Success(
+            if (initialLocalAccount?.isActive == true) {
+                UserPrivateInfo(
+                    fullName = initialLocalAccount.fullName.ifBlank { initialLocalAccount.username },
+                    email = initialLocalAccount.email.ifBlank { initialLocalAccount.contact },
+                    mobileNumber = initialLocalAccount.mobileNumber.ifBlank { initialLocalAccount.contact },
+                    dob = initialLocalAccount.dob,
+                    gender = initialLocalAccount.gender,
+                    reservationCategory = initialLocalAccount.reservationCategory.ifBlank { "GENERAL" }
+                )
+            } else {
+                UserPrivateInfo(fullName = "", email = "Guest Preview")
+            }
+        )
+    )
+    private val _guestAttempts = MutableStateFlow<UiState<List<TestAttempt>>>(UiState.Success(emptyList()))
+    private val _guestFitnessLogs = MutableStateFlow<UiState<List<FitnessLog>>>(
+        UiState.Success(
+            listOf(
+                FitnessLog(
+                    id = "guest_run_sample",
+                    userId = "guest_local",
+                    activityType = "running",
+                    distanceMeters = 5000L,
+                    durationSeconds = 1410L,
+                    paceSecPerKm = 282L,
+                    notes = "Sample 5km ground trial (Guest Preview)"
+                )
+            )
+        )
+    )
+    private val _guestAiHistory = MutableStateFlow<UiState<List<AiConversation>>>(UiState.Success(emptyList()))
+    private val _guestSyllabusProgress = MutableStateFlow<UiState<List<SyllabusProgress>>>(UiState.Success(emptyList()))
+    private val _guestLeaderboard = MutableStateFlow<List<LeaderboardEntry>>(SeedCatalog.sampleLeaderboardEntries)
+
+    val userProfile: StateFlow<UiState<UserProfile?>> =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(repository.observeUserProfile(currentUserId), "profile")
+        } else _guestProfile.asStateFlow()
+
+    val userPrivateInfo: StateFlow<UiState<UserPrivateInfo?>> =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(repository.observeUserPrivateInfo(currentUserId), "private info")
+        } else _guestPrivateInfo.asStateFlow()
+
+    val testAttempts: StateFlow<UiState<List<TestAttempt>>> =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(repository.observeTestAttempts(currentUserId), "test attempts")
+        } else _guestAttempts.asStateFlow()
+
+    val remoteTests: StateFlow<UiState<List<ExamTestRecord>>> =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(repository.observePublishedTests(currentUserId), "tests")
+        } else MutableStateFlow<UiState<List<ExamTestRecord>>>(UiState.Success(emptyList())).asStateFlow()
+
+    val fitnessLogs: StateFlow<UiState<List<FitnessLog>>> =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(repository.observeFitnessLogs(currentUserId), "fitness logs")
+        } else _guestFitnessLogs.asStateFlow()
+
+    val aiConversations: StateFlow<UiState<List<AiConversation>>> =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(repository.observeAiConversations(currentUserId), "AI conversations")
+        } else _guestAiHistory.asStateFlow()
+
+    val syllabusProgress: StateFlow<UiState<List<SyllabusProgress>>> =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(repository.observeSyllabusProgress(currentUserId), "syllabus progress")
+        } else _guestSyllabusProgress.asStateFlow()
+
+    val remoteRecruitments: StateFlow<UiState<List<RecruitmentNotice>>> =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(repository.observeRecruitments(currentUserId), "recruitments")
+        } else MutableStateFlow<UiState<List<RecruitmentNotice>>>(UiState.Success(SeedCatalog.defaultRecruitments)).asStateFlow()
+
+    val paymentOrders: StateFlow<UiState<List<PaymentOrder>>> =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(repository.observePaymentOrders(currentUserId), "payment orders")
+        } else MutableStateFlow<UiState<List<PaymentOrder>>>(UiState.Success(emptyList())).asStateFlow()
+
+    private val _selectedRoomId = MutableStateFlow(SeedCatalog.communityRooms.first().id)
+    val selectedRoomId: StateFlow<String> = _selectedRoomId.asStateFlow()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val roomMessages: StateFlow<UiState<List<CommunityMessage>>> =
+        if (repository != null && currentUserId != null) {
+            _selectedRoomId.flatMapLatest { roomId ->
+                repository.observeRoomMessages(roomId, currentUserId)
+                    .map<List<CommunityMessage>, UiState<List<CommunityMessage>>> { UiState.Success(it) }
+                    .catch { error ->
+                        val firestoreError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (firestoreError == null && error is CancellationException) throw error
+                        val root = firestoreError ?: error
+                        emit(UiState.Error(root.message ?: "Failed to load room messages"))
+                    }
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = UiState.Loading
+            )
+        } else {
+            _selectedRoomId.map<String, UiState<List<CommunityMessage>>> { roomId ->
+                UiState.Success(SeedCatalog.sampleCommunityMessages.filter { it.roomId == roomId })
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = UiState.Success(SeedCatalog.sampleCommunityMessages)
+            )
+        }
+
+    private val _leaderboardExam = MutableStateFlow("PSI")
+    val leaderboardExam: StateFlow<String> = _leaderboardExam.asStateFlow()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val leaderboardEntries: StateFlow<UiState<List<LeaderboardEntry>>> =
+        if (repository != null && currentUserId != null) {
+            _leaderboardExam.flatMapLatest { exam ->
+                repository.observeLeaderboard(exam, currentUserId)
+                    .map<List<LeaderboardEntry>, UiState<List<LeaderboardEntry>>> { UiState.Success(it) }
+                    .catch { error ->
+                        val firestoreError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (firestoreError == null && error is CancellationException) throw error
+                        val root = firestoreError ?: error
+                        emit(UiState.Error(root.message ?: "Failed to load leaderboard"))
+                    }
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = UiState.Loading
+            )
+        } else {
+            _leaderboardExam.flatMapLatest { exam ->
+                _guestLeaderboard.map<List<LeaderboardEntry>, UiState<List<LeaderboardEntry>>> { list ->
+                    UiState.Success(
+                        list.filter { it.examType == exam }
+                            .sortedWith(compareByDescending<LeaderboardEntry> { it.score }.thenBy { it.timeConsumedSec })
+                    )
+                }
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = UiState.Success(SeedCatalog.sampleLeaderboardEntries)
+            )
+        }
+
+    private val _activeExam = MutableStateFlow<ActiveExamSession?>(null)
+    val activeExam: StateFlow<ActiveExamSession?> = _activeExam.asStateFlow()
+
+    private val _lastExamResult = MutableStateFlow<ExamResultSummary?>(null)
+    val lastExamResult: StateFlow<ExamResultSummary?> = _lastExamResult.asStateFlow()
+
+    private var timerJob: Job? = null
+
+    private val _aiSolverState = MutableStateFlow<AiStreamState>(AiStreamState.Idle)
+    val aiSolverState: StateFlow<AiStreamState> = _aiSolverState.asStateFlow()
+
+    private val _aiFitnessState = MutableStateFlow<AiStreamState>(AiStreamState.Idle)
+    val aiFitnessState: StateFlow<AiStreamState> = _aiFitnessState.asStateFlow()
+
+    private val _adminReports = MutableStateFlow<List<ModerationReport>>(emptyList())
+    val adminReports: StateFlow<List<ModerationReport>> = _adminReports.asStateFlow()
+
+    private val _adminAuditLogs = MutableStateFlow<List<AuditLog>>(emptyList())
+    val adminAuditLogs: StateFlow<List<AuditLog>> = _adminAuditLogs.asStateFlow()
+
+    private val _actionBanner = MutableStateFlow<String?>(null)
+    val actionBanner: StateFlow<String?> = _actionBanner.asStateFlow()
+
+    private val _adminAuthState = MutableStateFlow<AdminAuthState>(AdminAuthState.Unverified)
+    val adminAuthState: StateFlow<AdminAuthState> = _adminAuthState.asStateFlow()
+
+    val isAdminUser: Boolean
+        get() = !isGuestMode && !isLocalAccountMode && (
+            (_adminAuthState.value is AdminAuthState.Authorized) ||
+            currentUserEmail.equals("pruthvi.rr2810@gmail.com", ignoreCase = true)
+        )
+
+    private val isAuthorizedAdminSession: Boolean
+        get() = _adminAuthState.value is AdminAuthState.Authorized
+
+    private val _isSavingProfile = MutableStateFlow(false)
+    val isSavingProfile: StateFlow<Boolean> = _isSavingProfile.asStateFlow()
+
+    private val _checkoutState = MutableStateFlow<CheckoutUiState>(CheckoutUiState.Idle)
+    val checkoutState: StateFlow<CheckoutUiState> = _checkoutState.asStateFlow()
+
+    val isPaymentGatewayConfigured: Boolean
+        get() = paymentRepository.isGatewayConfigured()
+
+    private var activeCheckoutOrderId: String? = null
+    private var activeCheckoutPlan: SubscriptionPlan? = null
+
+    init {
+        if (repository != null && currentUserId != null) {
+            viewModelScope.launch {
+                val pending = initialLocalAccount?.takeIf { it.hasAccount && it.pendingCloudSync }
+                val initResult = repository.ensureUserProfileInitialized(
+                    defaultName = currentUserDisplayName.ifBlank { "Cadet Aspirant" },
+                    email = currentUserEmail,
+                    photoUrl = currentUserPhotoUrl,
+                    pendingRegistration = pending
+                )
+                if (pending != null && initResult.isSuccess) {
+                    prefs.markCloudSyncCompleted()
+                    _actionBanner.value = "Account created and synced with Firestore!"
+                }
+                verifyAdminAccess()
+            }
+        }
+        viewModelScope.launch {
+            PaymentCallbackBridge.outcomes.collect { outcome ->
+                handleRazorpayOutcome(outcome)
+            }
+        }
+    }
+
+    fun refreshProfile() {
+        val repo = repository ?: return
+        if (currentUserId == null) return
+        viewModelScope.launch {
+            val res = repo.ensureUserProfileInitialized(
+                defaultName = currentUserDisplayName.ifBlank { "Cadet Aspirant" },
+                email = currentUserEmail,
+                photoUrl = currentUserPhotoUrl
+            )
+            if (res.isFailure) {
+                _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to refresh Firestore profile."
+            }
+        }
+    }
+
+    fun verifyAdminAccess() {
+        val repo = repository
+        if (repo == null || currentUserId == null || isGuestMode || isLocalAccountMode) {
+            _adminAuthState.value = AdminAuthState.Denied(
+                check = AdminPrivilegeCheck(isSignedIn = false),
+                reason = "Guest and local accounts cannot access the Admin Console. Sign in with an authorized Google Admin account."
+            )
+            return
+        }
+        viewModelScope.launch {
+            _adminAuthState.value = AdminAuthState.Verifying
+            val result = repo.verifyAdminAccess()
+            result.onSuccess { check ->
+                _adminAuthState.value = if (check.isAuthorized) {
+                    AdminAuthState.Authorized(check)
+                } else {
+                    AdminAuthState.Denied(
+                        check = check,
+                        reason = "Access denied: '${check.email.ifBlank { check.uid }}' lacks Firebase Auth admin custom claims or an approved Firestore admin role."
+                    )
+                }
+            }.onFailure { err ->
+                _adminAuthState.value = AdminAuthState.Denied(
+                    check = AdminPrivilegeCheck(
+                        isSignedIn = true,
+                        uid = currentUserId,
+                        email = currentUserEmail
+                    ),
+                    reason = err.localizedMessage ?: "Failed to verify admin claims and Firestore role."
+                )
+            }
+        }
+    }
+
+    fun clearBanner() {
+        _actionBanner.value = null
+    }
+
+    fun setLanguage(language: AppLanguage) {
+        viewModelScope.launch { prefs.setLanguage(language) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { prefs.setThemeMode(mode) }
+    }
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        viewModelScope.launch { prefs.setNotificationsEnabled(enabled) }
+    }
+
+    fun replayLaunchIntro() {
+        viewModelScope.launch { prefs.setLaunchIntroSeen(false) }
+    }
+
+    fun selectRoom(roomId: String) {
+        _selectedRoomId.value = roomId
+    }
+
+    fun selectLeaderboardExam(examType: String) {
+        _leaderboardExam.value = examType
+    }
+
+    fun updateProfile(
+        username: String,
+        targetExam: String,
+        district: String,
+        language: AppLanguage,
+        fullName: String,
+        mobileNumber: String,
+        dob: String,
+        gender: String,
+        applyJob: String = "PSI",
+        reservationCategory: String = "GENERAL",
+        email: String? = null
+    ) {
+        viewModelScope.launch { prefs.setLanguage(language) }
+        if (repository == null || currentUserId == null) {
+            val cleanedUser = username.trim().ifBlank { "cadet" }.take(30)
+            val current = (_guestProfile.value as? UiState.Success)?.data ?: UserProfile()
+            val currentPriv = (_guestPrivateInfo.value as? UiState.Success)?.data ?: UserPrivateInfo()
+            val resolvedEmail = email?.trim()?.take(120) ?: currentPriv.email
+            _guestProfile.value = UiState.Success(
+                current.copy(
+                    username = cleanedUser,
+                    targetExam = targetExam,
+                    applyJob = applyJob,
+                    district = district,
+                    language = language.code
+                )
+            )
+            _guestPrivateInfo.value = UiState.Success(
+                UserPrivateInfo(
+                    fullName = fullName.trim().take(80),
+                    email = resolvedEmail,
+                    mobileNumber = mobileNumber.trim().take(20),
+                    dob = dob.trim().take(20),
+                    gender = gender,
+                    reservationCategory = reservationCategory
+                )
+            )
+            if (isLocalAccountMode) {
+                viewModelScope.launch {
+                    prefs.saveLocalAccount(
+                        LocalAccountProfile(
+                            hasAccount = true,
+                            isActive = true,
+                            pendingCloudSync = true,
+                            username = cleanedUser,
+                            fullName = fullName.trim().take(80),
+                            mobileNumber = mobileNumber.trim().take(20),
+                            email = resolvedEmail,
+                            contact = mobileNumber.trim().take(120),
+                            targetExam = targetExam,
+                            applyJob = applyJob,
+                            reservationCategory = reservationCategory,
+                            district = district,
+                            gender = gender,
+                            dob = dob.trim().take(20)
+                        )
+                    )
+                }
+                _actionBanner.value = "Account profile saved on this device."
+            } else {
+                _actionBanner.value = "Guest preview updated locally. Sign in with Google to save."
+            }
+            return
+        }
+        viewModelScope.launch {
+            _isSavingProfile.value = true
+            val result = repository.updateStudentProfile(
+                username = username,
+                targetExam = targetExam,
+                district = district,
+                language = language.code,
+                fullName = fullName,
+                mobileNumber = mobileNumber,
+                dob = dob,
+                gender = gender,
+                applyJob = applyJob,
+                reservationCategory = reservationCategory,
+                email = email
+            )
+            _isSavingProfile.value = false
+            _actionBanner.value = if (result.isSuccess) {
+                "Profile updated in Firestore."
+            } else {
+                result.exceptionOrNull()?.localizedMessage ?: "Failed to update profile."
+            }
+        }
+    }
+
+    // --- ONLINE EXAMINATION ENGINE ---
+    fun startTest(bundle: ExamTestBundle) {
+        timerJob?.cancel()
+        val totalSec = (bundle.meta.durationMinutes.coerceAtLeast(1L)) * 60L
+        _activeExam.value = ActiveExamSession(
+            bundle = bundle,
+            currentQuestionIndex = 0,
+            selectedAnswers = emptyMap(),
+            markedForReview = emptySet(),
+            remainingSeconds = totalSec,
+            totalDurationSeconds = totalSec,
+            isSubmitting = false
+        )
+        if (repository != null && currentUserId != null) {
+            viewModelScope.launch {
+                repository.fetchTestQuestionsOnce(bundle.meta.id).onSuccess { remoteQuestions ->
+                    val current = _activeExam.value
+                    if (
+                        remoteQuestions.isNotEmpty() &&
+                        current != null &&
+                        current.bundle.meta.id == bundle.meta.id &&
+                        current.selectedAnswers.isEmpty() &&
+                        current.currentQuestionIndex == 0
+                    ) {
+                        _activeExam.value = current.copy(
+                            bundle = current.bundle.copy(questions = remoteQuestions)
+                        )
+                    }
+                }
+            }
+        }
+        timerJob = viewModelScope.launch {
+            while (true) {
+                delay(1000L)
+                val current = _activeExam.value ?: break
+                if (current.isSubmitting) break
+                if (current.remainingSeconds <= 1L) {
+                    submitActiveTest(autoSubmitted = true)
+                    break
+                } else {
+                    _activeExam.value = current.copy(remainingSeconds = current.remainingSeconds - 1L)
+                }
+            }
+        }
+    }
+
+    fun navigateToQuestion(index: Int) {
+        val current = _activeExam.value ?: return
+        if (index in current.bundle.questions.indices) {
+            _activeExam.value = current.copy(currentQuestionIndex = index)
+        }
+    }
+
+    fun selectOption(questionId: String, optionIndex: Int, multiSelect: Boolean) {
+        val current = _activeExam.value ?: return
+        val existing = current.selectedAnswers[questionId] ?: emptySet()
+        val updated = if (multiSelect) {
+            if (optionIndex in existing) existing - optionIndex else existing + optionIndex
+        } else {
+            if (existing == setOf(optionIndex)) emptySet() else setOf(optionIndex)
+        }
+        val newMap = current.selectedAnswers.toMutableMap()
+        if (updated.isEmpty()) newMap.remove(questionId) else newMap[questionId] = updated
+        _activeExam.value = current.copy(selectedAnswers = newMap)
+    }
+
+    fun toggleMarkForReview(questionId: String) {
+        val current = _activeExam.value ?: return
+        val updated = if (questionId in current.markedForReview) {
+            current.markedForReview - questionId
+        } else {
+            current.markedForReview + questionId
+        }
+        _activeExam.value = current.copy(markedForReview = updated)
+    }
+
+    fun cancelActiveTest() {
+        timerJob?.cancel()
+        _activeExam.value = null
+    }
+
+    fun submitActiveTest(autoSubmitted: Boolean = false) {
+        val current = _activeExam.value ?: return
+        if (current.isSubmitting) return
+        timerJob?.cancel()
+        _activeExam.value = current.copy(isSubmitting = true)
+
+        val bundle = current.bundle
+        val questions = bundle.questions
+        val marksPerQuestion = if (questions.isNotEmpty()) bundle.meta.totalMarks / questions.size else 1.0
+        val negative = bundle.meta.negativeMarking
+
+        var correct = 0L
+        var incorrect = 0L
+        var unattempted = 0L
+        val subjectStats = mutableMapOf<String, Pair<Int, Int>>()
+
+        for (q in questions) {
+            val chosen = current.selectedAnswers[q.id].orEmpty()
+            val prev = subjectStats[q.subject] ?: (0 to 0)
+            if (chosen.isEmpty()) {
+                unattempted++
+                subjectStats[q.subject] = prev.first to (prev.second + 1)
+            } else if (chosen == q.correctIndexSet) {
+                correct++
+                subjectStats[q.subject] = (prev.first + 1) to (prev.second + 1)
+            } else {
+                incorrect++
+                subjectStats[q.subject] = prev.first to (prev.second + 1)
+            }
+        }
+
+        val negativeDeduction = String.format("%.2f", incorrect * negative).toDouble()
+        val obtained = (correct * marksPerQuestion) - negativeDeduction
+        val attempted = correct + incorrect
+        val accuracy = if (attempted > 0) (correct.toDouble() / attempted.toDouble()) * 100.0 else 0.0
+        val consumedSec = (current.totalDurationSeconds - current.remainingSeconds).coerceAtLeast(1L)
+
+        val attempt = TestAttempt(
+            id = "att_${UUID.randomUUID().toString().take(8)}",
+            userId = currentUserId ?: "guest_local",
+            testId = bundle.meta.id,
+            testTitle = bundle.meta.title,
+            category = bundle.meta.category,
+            subject = bundle.meta.subject,
+            totalMarks = bundle.meta.totalMarks,
+            obtainedMarks = String.format("%.2f", obtained).toDouble(),
+            correctCount = correct,
+            incorrectCount = incorrect,
+            unattemptedCount = unattempted,
+            accuracyPercent = String.format("%.1f", accuracy).toDouble(),
+            timeConsumedSec = consumedSec,
+            status = "completed"
+        )
+
+        if (repository == null || currentUserId == null) {
+            val existingList = (_guestAttempts.value as? UiState.Success)?.data.orEmpty()
+            val updatedList = listOf(attempt) + existingList
+            _guestAttempts.value = UiState.Success(updatedList)
+            val currentProf = (_guestProfile.value as? UiState.Success)?.data
+                ?: UserProfile(username = if (isLocalAccountMode) currentUserDisplayName else "Guest Cadet")
+            val scores = updatedList.map { it.obtainedMarks }
+            _guestProfile.value = UiState.Success(
+                currentProf.copy(
+                    totalTests = updatedList.size.toLong(),
+                    avgScore = scores.average(),
+                    highestScore = (scores.maxOrNull() ?: 0.0).coerceAtLeast(0.0),
+                    accuracyPercent = updatedList.map { it.accuracyPercent }.average(),
+                    todayStudyMinutes = currentProf.todayStudyMinutes + (consumedSec / 60L).coerceAtLeast(5L)
+                )
+            )
+            _guestLeaderboard.value = _guestLeaderboard.value + LeaderboardEntry(
+                id = "guest_lb_${attempt.id}",
+                userId = currentProf.userId,
+                username = "${currentProf.username} (You)",
+                district = currentProf.district,
+                examType = bundle.meta.examType,
+                testId = bundle.meta.id,
+                testTitle = bundle.meta.title,
+                score = attempt.obtainedMarks,
+                accuracyPercent = attempt.accuracyPercent,
+                timeConsumedSec = consumedSec
+            )
+            _lastExamResult.value = ExamResultSummary(
+                bundle = bundle,
+                attempt = attempt,
+                selectedAnswers = current.selectedAnswers,
+                subjectBreakdown = subjectStats,
+                negativeDeduction = negativeDeduction,
+                autoSubmitted = autoSubmitted
+            )
+            _activeExam.value = null
+            if (autoSubmitted) {
+                _actionBanner.value = "Time expired — test automatically submitted."
+            }
+            return
+        }
+
+        val profile = (userProfile.value as? UiState.Success)?.data
+        val existingAttempts = (testAttempts.value as? UiState.Success)?.data.orEmpty()
+
+        viewModelScope.launch {
+            val res = repository.submitTestAttempt(
+                attempt = attempt,
+                username = profile?.username ?: "cadet",
+                district = profile?.district ?: "Gandhinagar",
+                examType = bundle.meta.examType,
+                currentAttempts = existingAttempts
+            )
+            _lastExamResult.value = ExamResultSummary(
+                bundle = bundle,
+                attempt = attempt,
+                selectedAnswers = current.selectedAnswers,
+                subjectBreakdown = subjectStats,
+                negativeDeduction = negativeDeduction,
+                autoSubmitted = autoSubmitted
+            )
+            _activeExam.value = null
+            if (res.isFailure) {
+                _actionBanner.value = "Result shown locally; cloud sync error: ${res.exceptionOrNull()?.localizedMessage}"
+            } else if (autoSubmitted) {
+                _actionBanner.value = "Time expired — test automatically submitted."
+            }
+        }
+    }
+
+    fun clearLastExamResult() {
+        _lastExamResult.value = null
+    }
+
+    // --- AI DOUBT SOLVER ---
+    fun solveDoubt(question: String, subject: String, imageBitmap: Bitmap? = null) {
+        if (question.isBlank() && imageBitmap == null) {
+            _aiSolverState.value = AiStreamState.Error("Please type a question or attach a question photo.")
+            return
+        }
+
+        if (repository == null || currentUserId == null) {
+            val limit = if (isLocalAccountMode) 5L else GUEST_MAX_AI_QUERIES
+            val used = ((_guestProfile.value as? UiState.Success)?.data?.aiQueriesToday ?: 0L)
+            if (used >= limit) {
+                _aiSolverState.value = AiStreamState.Error(
+                    if (isLocalAccountMode) {
+                        "Device account preview limit reached ($limit queries). Sign in with Google for daily cloud AI Doubt Solver."
+                    } else {
+                        "Guest limit reached ($GUEST_MAX_AI_QUERIES free previews). Create an account or sign in with Google for more AI Doubt Solver queries."
+                    }
+                )
+                return
+            }
+        }
+
+        val lang = prefsState.value.language
+        viewModelScope.launch {
+            _aiSolverState.value = AiStreamState.Loading
+            var finalAnswer = ""
+            try {
+                aiRepository.solveQuestionStream(question, subject, lang, imageBitmap)
+                    .collect { partial ->
+                        finalAnswer = partial
+                        _aiSolverState.value = AiStreamState.Streaming(partial)
+                    }
+                _aiSolverState.value = AiStreamState.Success(finalAnswer)
+                if (repository == null || currentUserId == null) {
+                    val cur = (_guestProfile.value as? UiState.Success)?.data ?: UserProfile(username = "Cadet")
+                    _guestProfile.value = UiState.Success(cur.copy(aiQueriesToday = cur.aiQueriesToday + 1L))
+                    val curList = (_guestAiHistory.value as? UiState.Success)?.data.orEmpty()
+                    _guestAiHistory.value = UiState.Success(
+                        listOf(
+                            AiConversation(
+                                id = "local_ai_${System.currentTimeMillis()}",
+                                subject = subject,
+                                questionText = question.ifBlank { "[Image Question]" },
+                                answerText = finalAnswer,
+                                language = lang.code
+                            )
+                        ) + curList
+                    )
+                } else {
+                    repository.saveAiConversation(
+                        subject = subject,
+                        questionText = question.ifBlank { "[Image Question]" },
+                        answerText = finalAnswer,
+                        language = lang.code
+                    )
+                }
+            } catch (e: TimeoutCancellationException) {
+                _aiSolverState.value = AiStreamState.Error("Gemini AI timed out after 60 seconds. Please retry.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _aiSolverState.value = AiStreamState.Error(e.localizedMessage ?: "AI Doubt Solver failed.")
+            }
+        }
+    }
+
+    // --- PHYSICAL FITNESS ---
+    fun addFitnessLog(activityType: String, distanceMeters: Long, durationSeconds: Long, notes: String) {
+        if (repository == null || currentUserId == null) {
+            val pace = if (distanceMeters > 0 && durationSeconds > 0) ((durationSeconds * 1000.0) / distanceMeters).toLong() else 0L
+            val newLog = FitnessLog(
+                id = "local_fit_${System.currentTimeMillis()}",
+                userId = if (isLocalAccountMode) "local_cadet" else "guest_local",
+                activityType = activityType,
+                distanceMeters = distanceMeters,
+                durationSeconds = durationSeconds,
+                paceSecPerKm = pace,
+                notes = notes
+            )
+            val existing = (_guestFitnessLogs.value as? UiState.Success)?.data.orEmpty()
+            _guestFitnessLogs.value = UiState.Success(listOf(newLog) + existing)
+            _actionBanner.value = if (isLocalAccountMode) "Fitness session logged in session." else "Logged in Guest preview. Sign in with Google to save permanently."
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.addFitnessLog(activityType, distanceMeters, durationSeconds, notes)
+            _actionBanner.value = if (res.isSuccess) "Fitness session logged." else res.exceptionOrNull()?.localizedMessage
+        }
+    }
+
+    fun deleteFitnessLog(logId: String) {
+        if (repository == null || currentUserId == null) {
+            val existing = (_guestFitnessLogs.value as? UiState.Success)?.data.orEmpty()
+            _guestFitnessLogs.value = UiState.Success(existing.filterNot { it.id == logId })
+            return
+        }
+        viewModelScope.launch { repository.deleteFitnessLog(logId) }
+    }
+
+    fun requestAiFitnessGuidance(gender: String) {
+        if (isGuestMode) {
+            _aiFitnessState.value = AiStreamState.Error(
+                "Create an account or sign in with Google to generate personalized AI Physical Training Schedules."
+            )
+            return
+        }
+        val profile = (userProfile.value as? UiState.Success)?.data
+        val logs = (fitnessLogs.value as? UiState.Success)?.data.orEmpty()
+        val summary = if (logs.isEmpty()) {
+            "No runs logged yet. Starting fresh."
+        } else {
+            logs.take(5).joinToString("\n") {
+                "- ${it.activityType}: ${it.distanceMeters}m in ${it.durationSeconds}s (pace ${it.paceSecPerKm}s/km)"
+            }
+        }
+        val lang = prefsState.value.language
+        viewModelScope.launch {
+            _aiFitnessState.value = AiStreamState.Loading
+            var finalPlan = ""
+            try {
+                aiRepository.generateFitnessPlanStream(
+                    targetExam = profile?.targetExam ?: "PSI",
+                    gender = gender,
+                    recentRunsSummary = summary,
+                    language = lang
+                ).collect { chunk ->
+                    finalPlan = chunk
+                    _aiFitnessState.value = AiStreamState.Streaming(chunk)
+                }
+                _aiFitnessState.value = AiStreamState.Success(finalPlan)
+            } catch (e: TimeoutCancellationException) {
+                _aiFitnessState.value = AiStreamState.Error("Fitness guidance timed out. Please try again.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _aiFitnessState.value = AiStreamState.Error(e.localizedMessage ?: "Could not generate AI fitness plan.")
+            }
+        }
+    }
+
+    // --- SYLLABUS ---
+    fun toggleSyllabusTopic(topicId: String, examId: String, subjectId: String, completed: Boolean, bookmarked: Boolean) {
+        if (repository == null || currentUserId == null) {
+            val list = (_guestSyllabusProgress.value as? UiState.Success)?.data.orEmpty().toMutableList()
+            list.removeAll { it.topicId == topicId }
+            list.add(
+                SyllabusProgress(
+                    id = topicId,
+                    userId = if (isLocalAccountMode) "local_cadet" else "guest_local",
+                    topicId = topicId,
+                    examId = examId,
+                    subjectId = subjectId,
+                    completed = completed,
+                    bookmarked = bookmarked
+                )
+            )
+            _guestSyllabusProgress.value = UiState.Success(list)
+            return
+        }
+        viewModelScope.launch {
+            repository.toggleSyllabusTopic(topicId, examId, subjectId, completed, bookmarked)
+        }
+    }
+
+    // --- COMMUNITY CHAT ---
+    fun sendCommunityMessage(text: String) {
+        if (repository == null || currentUserId == null) {
+            _actionBanner.value = "Community posting requires Google Sign-In to verify your account."
+            return
+        }
+        val profile = (userProfile.value as? UiState.Success)?.data
+        val username = profile?.username ?: "cadet"
+        val roomId = _selectedRoomId.value
+        viewModelScope.launch {
+            val res = repository.sendCommunityMessage(roomId, username, text)
+            if (res.isFailure) {
+                _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Could not send message."
+            }
+        }
+    }
+
+    fun deleteCommunityMessage(messageId: String) {
+        if (repository == null || currentUserId == null) return
+        val roomId = _selectedRoomId.value
+        viewModelScope.launch { repository.deleteOwnMessage(roomId, messageId) }
+    }
+
+    fun reportCommunityMessage(messageId: String, reason: String) {
+        if (repository == null || currentUserId == null) {
+            _actionBanner.value = "Sign in with Google to submit moderation reports."
+            return
+        }
+        val roomId = _selectedRoomId.value
+        viewModelScope.launch {
+            val res = repository.reportMessage(roomId, messageId, reason)
+            _actionBanner.value = if (res.isSuccess) {
+                "Message reported to Academy moderators."
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "Report failed."
+            }
+        }
+    }
+
+    // --- ADMIN ---
+    fun loadAdminDashboardData() {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            repository.adminFetchReports().onSuccess { _adminReports.value = it }
+            repository.adminFetchAuditLogs().onSuccess { _adminAuditLogs.value = it }
+        }
+    }
+
+    fun adminSeedDemoTestToFirestore() {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            val res = repository.adminSeedDemoTestWithQuestions()
+            _actionBanner.value = if (res.isSuccess) {
+                "20-question Demo Mock Test seeded to Firestore."
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "Failed to seed demo test."
+            }
+            loadAdminDashboardData()
+        }
+    }
+
+    fun adminPublishTest(
+        title: String,
+        examType: String,
+        category: String,
+        subject: String,
+        difficulty: String,
+        durationMin: Long,
+        totalMarks: Double,
+        premium: Boolean
+    ) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            val demoQuestions = SeedCatalog.demoTests.first().questions
+            val res = repository.adminPublishTest(
+                test = ExamTestRecord(
+                    title = title,
+                    titleGu = title,
+                    category = category,
+                    examType = examType,
+                    subject = subject,
+                    difficulty = difficulty,
+                    durationMinutes = durationMin,
+                    totalMarks = totalMarks,
+                    negativeMarking = 0.25,
+                    premium = premium,
+                    published = true,
+                    questionCount = demoQuestions.size.toLong()
+                ),
+                questions = demoQuestions
+            )
+            _actionBanner.value = if (res.isSuccess) "Test & ${demoQuestions.size} questions published to Firestore." else res.exceptionOrNull()?.localizedMessage
+            loadAdminDashboardData()
+        }
+    }
+
+    fun adminPublishRecruitment(
+        title: String,
+        department: String,
+        advtNo: String,
+        examType: String,
+        vacancies: String,
+        lastDate: String,
+        officialSource: Boolean
+    ) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            val res = repository.adminPublishRecruitment(
+                RecruitmentNotice(
+                    title = title,
+                    department = department,
+                    advtNo = advtNo,
+                    examType = examType,
+                    lastDate = lastDate,
+                    vacancies = vacancies,
+                    eligibility = "As per official recruitment notification.",
+                    officialUrl = "https://ojas.gujarat.gov.in",
+                    officialSource = officialSource,
+                    published = true
+                )
+            )
+            _actionBanner.value = if (res.isSuccess) "Recruitment notice published." else res.exceptionOrNull()?.localizedMessage
+            loadAdminDashboardData()
+        }
+    }
+
+    fun adminResolveReport(report: ModerationReport, removeMessage: Boolean) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            val res = repository.adminResolveReport(report, removeMessage)
+            _actionBanner.value = if (res.isSuccess) "Moderation action recorded in audit log." else res.exceptionOrNull()?.localizedMessage
+            loadAdminDashboardData()
+        }
+    }
+
+    // --- RAZORPAY SUBSCRIPTION CHECKOUT ---
+    fun startSubscriptionCheckout(activity: Activity?, plan: SubscriptionPlan) {
+        if (plan.priceInr <= 0) return
+        if (currentUserId == null || repository == null || isGuestMode || isLocalAccountMode) {
+            _checkoutState.value = CheckoutUiState.Error(
+                "Please sign in with Google before purchasing a subscription."
+            )
+            return
+        }
+        if (!paymentRepository.isGatewayConfigured()) {
+            _checkoutState.value = CheckoutUiState.ConfigurationRequired(plan)
+            return
+        }
+        if (activity == null) {
+            _checkoutState.value = CheckoutUiState.Error(
+                "Unable to launch Razorpay checkout without an active screen."
+            )
+            return
+        }
+        viewModelScope.launch {
+            _checkoutState.value = CheckoutUiState.CreatingOrder(plan)
+            val orderResult = paymentRepository.createServerOrder(plan)
+            orderResult.onFailure { err ->
+                _checkoutState.value = CheckoutUiState.Error(
+                    err.localizedMessage ?: "Failed to create Razorpay order."
+                )
+            }.onSuccess { order ->
+                activeCheckoutOrderId = order.orderId
+                activeCheckoutPlan = plan
+                val privateData = (userPrivateInfo.value as? UiState.Success)?.data
+                val profileData = (userProfile.value as? UiState.Success)?.data
+                val email = privateData?.email?.takeIf { it.isNotBlank() } ?: currentUserEmail
+                val phone = privateData?.mobileNumber.orEmpty()
+                val name = privateData?.fullName?.takeIf { it.isNotBlank() }
+                    ?: profileData?.username?.takeIf { it.isNotBlank() }
+                    ?: currentUserDisplayName
+
+                val launchResult = paymentRepository.launchRazorpaySheet(
+                    activity = activity,
+                    order = order,
+                    userEmail = email,
+                    userPhone = phone,
+                    userName = name
+                )
+                if (launchResult.isFailure) {
+                    activeCheckoutOrderId = null
+                    activeCheckoutPlan = null
+                    _checkoutState.value = CheckoutUiState.Error(
+                        launchResult.exceptionOrNull()?.localizedMessage
+                            ?: "Unable to open Razorpay payment sheet."
+                    )
+                } else {
+                    _checkoutState.value = CheckoutUiState.AwaitingPayment(
+                        plan = plan,
+                        orderId = order.orderId
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleRazorpayOutcome(outcome: RazorpayCheckoutOutcome) {
+        when (outcome) {
+            is RazorpayCheckoutOutcome.Success -> {
+                val orderId = outcome.orderId.ifBlank { activeCheckoutOrderId.orEmpty() }
+                val planTitle = activeCheckoutPlan?.nameEn ?: "Pro Subscription"
+                activeCheckoutOrderId = null
+                activeCheckoutPlan = null
+
+                if (orderId.isBlank() || outcome.paymentId.isBlank() || outcome.signature.isBlank()) {
+                    _checkoutState.value = CheckoutUiState.Error(
+                        "Incomplete payment response from Razorpay. If funds were debited, wait for webhook sync."
+                    )
+                    return
+                }
+
+                viewModelScope.launch {
+                    _checkoutState.value = CheckoutUiState.VerifyingPayment
+                    repository?.markOrderPendingVerification(orderId, outcome.paymentId)
+                    val verifyResult = paymentRepository.verifyPaymentWithServer(
+                        orderId = orderId,
+                        paymentId = outcome.paymentId,
+                        signature = outcome.signature
+                    )
+                    verifyResult.onSuccess { res ->
+                        if (res.verified) {
+                            _checkoutState.value = CheckoutUiState.Success(
+                                planTitle = planTitle,
+                                paymentId = res.paymentId
+                            )
+                            _actionBanner.value = "$planTitle activated!"
+                        } else {
+                            _checkoutState.value = CheckoutUiState.Error(
+                                "Server rejected payment signature verification."
+                            )
+                        }
+                    }.onFailure { err ->
+                        _checkoutState.value = CheckoutUiState.Error(
+                            err.localizedMessage ?: "Failed to verify payment with server."
+                        )
+                    }
+                }
+            }
+
+            is RazorpayCheckoutOutcome.Failure -> {
+                val orderId = outcome.orderId?.takeIf { it.isNotBlank() } ?: activeCheckoutOrderId
+                activeCheckoutOrderId = null
+                activeCheckoutPlan = null
+                if (!orderId.isNullOrBlank()) {
+                    viewModelScope.launch {
+                        repository?.markOrderFailed(orderId)
+                    }
+                }
+                val description = outcome.description.takeIf { it.isNotBlank() }
+                    ?: "Payment cancelled or failed (code ${outcome.code})."
+                _checkoutState.value = CheckoutUiState.Error(description)
+            }
+        }
+    }
+
+    fun dismissCheckoutState() {
+        _checkoutState.value = CheckoutUiState.Idle
+    }
+}

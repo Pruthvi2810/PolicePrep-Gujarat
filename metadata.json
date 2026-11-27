@@ -1,0 +1,6 @@
+{
+  "name": "Gujarat Police Academy",
+  "description": "AI-powered competitive examination preparation platform for Gujarat Police recruitment (PSI, LRD Constable, Jail Sepoy) with mock tests, Gemini AI doubt solver, syllabus, physical fitness tracker, and community discussions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
