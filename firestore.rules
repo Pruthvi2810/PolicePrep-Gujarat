@@ -70,7 +70,32 @@ service cloud.firestore {
              (!('mobileNumber' in data) || (data.mobileNumber is string && data.mobileNumber.size() <= 20)) &&
              (!('dob' in data) || (data.dob is string && data.dob.size() <= 20)) &&
              (!('gender' in data) || (data.gender in ['Male', 'Female', 'Other', 'Unspecified'])) &&
-             (!('reservationCategory' in data) || (data.reservationCategory in ['GENERAL', 'EWS', 'OBC', 'SC', 'ST', 'EX_ARMY', 'Unspecified']));
+             (!('reservationCategory' in data) || (data.reservationCategory in ['GENERAL', 'EWS', 'OBC', 'SC', 'ST', 'EX_ARMY', 'Unspecified'])) &&
+             (!('otpChannel' in data) || (data.otpChannel in ['mobile', 'email', 'google', ''])) &&
+             (!('otpVerified' in data) || (
+               data.otpVerified is bool && (
+                 data.otpVerified == false ||
+                 ('otpChannel' in data && data.otpChannel == 'mobile' &&
+                  'phone_number' in request.auth.token &&
+                  request.auth.token.phone_number != null &&
+                  'mobileNumber' in data &&
+                  data.mobileNumber == request.auth.token.phone_number) ||
+                 ('otpChannel' in data && data.otpChannel == 'email' &&
+                  'email_otp_verified' in request.auth.token &&
+                  request.auth.token.email_otp_verified == true &&
+                  (!('email' in data) || data.email == '' ||
+                   ('verifiedEmail' in request.auth.token && data.email == request.auth.token.verifiedEmail) ||
+                   ('email' in request.auth.token && data.email == request.auth.token.email))) ||
+                 ('otpChannel' in data && data.otpChannel == 'google' &&
+                  'firebase' in request.auth.token &&
+                  'sign_in_provider' in request.auth.token.firebase &&
+                  request.auth.token.firebase.sign_in_provider == 'google.com' &&
+                  'email_verified' in request.auth.token &&
+                  request.auth.token.email_verified == true &&
+                  (!('email' in data) || data.email == '' ||
+                   ('email' in request.auth.token && data.email == request.auth.token.email)))
+               )
+             ));
     }
 
     function isValidTestAttempt(data) {
@@ -93,6 +118,7 @@ service cloud.firestore {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
              data.activityType in ['running', 'long_jump', 'high_jump', 'strength'] &&
              data.distanceMeters is int && data.distanceMeters >= 0 && data.distanceMeters <= 100000 &&
+             (!('distanceCentimeters' in data) || (data.distanceCentimeters is int && data.distanceCentimeters >= 0 && data.distanceCentimeters <= 10000000)) &&
              data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 86400 &&
              data.paceSecPerKm is int && data.paceSecPerKm >= 0 && data.paceSecPerKm <= 3600 &&
              (!('notes' in data) || (data.notes is string && data.notes.size() <= 400));
@@ -125,6 +151,14 @@ service cloud.firestore {
              data.razorpayOrderId is string && isValidId(data.razorpayOrderId) &&
              (!('razorpayPaymentId' in data) || (data.razorpayPaymentId is string && data.razorpayPaymentId.size() <= 128)) &&
              data.status in ['created', 'pending_verification', 'verified', 'failed'];
+    }
+
+    function isValidFcmToken(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.token is string && data.token.size() >= 10 && data.token.size() <= 512 &&
+             data.platform == 'android' &&
+             data.notificationsEnabled is bool &&
+             data.examAlertsEnabled is bool;
     }
 
     function isValidExamTest(data) {
@@ -186,7 +220,7 @@ service cloud.firestore {
              data.testTitle is string && data.testTitle.size() >= 1 && data.testTitle.size() <= 140 &&
              data.score is number && data.score >= -500 && data.score <= 1000 &&
              data.accuracyPercent is number && data.accuracyPercent >= 0 && data.accuracyPercent <= 100 &&
-             data.timeConsumedSec is int && data.timeConsumedSec >= 0 && data.timeConsumedSec <= 86400;
+             data.timeConsumedSec is int && data.timeConsumedSec >= 5 && data.timeConsumedSec <= 86400;
     }
 
     function isValidRecruitmentNotice(data) {
@@ -197,7 +231,7 @@ service cloud.firestore {
              data.lastDate is string && data.lastDate.size() >= 2 && data.lastDate.size() <= 40 &&
              data.vacancies is string && data.vacancies.size() >= 1 && data.vacancies.size() <= 40 &&
              data.eligibility is string && data.eligibility.size() >= 2 && data.eligibility.size() <= 500 &&
-             data.officialUrl is string && data.officialUrl.size() <= 300 &&
+             data.officialUrl is string && data.officialUrl.size() <= 300 && (data.officialUrl == '' || data.officialUrl.matches('^https://.*')) &&
              data.officialSource is bool &&
              data.published is bool;
     }
@@ -208,6 +242,58 @@ service cloud.firestore {
              data.action is string && data.action.size() >= 2 && data.action.size() <= 80 &&
              data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
              data.details is string && data.details.size() <= 500;
+    }
+
+    function isValidSavedQuestion(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.questionId is string && isValidId(data.questionId) &&
+             data.testId is string && isValidId(data.testId) &&
+             data.testTitle is string && data.testTitle.size() >= 1 && data.testTitle.size() <= 140 &&
+             data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 80 &&
+             (!('topic' in data) || (data.topic is string && data.topic.size() <= 80)) &&
+             data.questionEn is string && data.questionEn.size() >= 3 && data.questionEn.size() <= 2000 &&
+             (!('questionGu' in data) || (data.questionGu is string && data.questionGu.size() <= 2000)) &&
+             data.optionsEn is list && data.optionsEn.size() == 4 &&
+             data.optionsGu is list && data.optionsGu.size() == 4 &&
+             data.correctIndices is list && data.correctIndices.size() >= 1 && data.correctIndices.size() <= 4 &&
+             (!('explanationEn' in data) || (data.explanationEn is string && data.explanationEn.size() <= 2000)) &&
+             (!('explanationGu' in data) || (data.explanationGu is string && data.explanationGu.size() <= 2000)) &&
+             (!('revisionNote' in data) || (data.revisionNote is string && data.revisionNote.size() <= 500));
+    }
+
+    function isValidForumThread(data) {
+      return data.authorId is string && data.authorId.size() >= 1 && data.authorId.size() <= 128 &&
+             data.authorUsername is string && data.authorUsername.size() >= 2 && data.authorUsername.size() <= 30 &&
+             data.threadType in ['question', 'study_tip'] &&
+             data.examType in ['PSI', 'LRD', 'JAIL_SEPOY', 'GPSC', 'GSSSB', 'ALL'] &&
+             data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 80 &&
+             data.title is string && data.title.size() >= 5 && data.title.size() <= 140 &&
+             !data.title.matches('.*(https?://|www\\.).*') &&
+             data.body is string && data.body.size() >= 10 && data.body.size() <= 3000 &&
+             !data.body.matches('.*(https?://|www\\.).*') &&
+             data.replyCount is int && data.replyCount >= 0 && data.replyCount <= 100000 &&
+             data.status in ['active', 'flagged', 'removed'];
+    }
+
+    function isValidForumReply(data) {
+      return data.threadId is string && isValidId(data.threadId) &&
+             data.authorId is string && data.authorId.size() >= 1 && data.authorId.size() <= 128 &&
+             data.authorUsername is string && data.authorUsername.size() >= 2 && data.authorUsername.size() <= 30 &&
+             data.body is string && data.body.size() >= 2 && data.body.size() <= 1500 &&
+             !data.body.matches('.*(https?://|www\\.).*') &&
+             data.status in ['active', 'flagged', 'removed'];
+    }
+
+    function isValidAcademyNotification(data) {
+      return data.title is string && data.title.size() >= 3 && data.title.size() <= 120 &&
+             data.body is string && data.body.size() >= 5 && data.body.size() <= 600 &&
+             data.category in ['announcement', 'mock_test', 'exam_result', 'recruitment', 'subscription'] &&
+             data.targetRoute in ['dashboard', 'tests', 'recruitments', 'forum', 'saved', 'subscription', 'profile'] &&
+             data.targetAudience in ['all', 'free', 'pro', 'psi', 'lrd'] &&
+             data.priority in ['normal', 'high'] &&
+             data.published is bool &&
+             data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+             data.createdByUsername is string && data.createdByUsername.size() >= 2 && data.createdByUsername.size() <= 40;
     }
 
     // 4. Collection Rules
@@ -257,7 +343,7 @@ service cloud.firestore {
                          isOwner(userId) &&
                          incoming().userId == request.auth.uid &&
                          incoming().keys().hasAll(['userId', 'fullName', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'fullName', 'email', 'mobileNumber', 'dob', 'gender', 'reservationCategory', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'fullName', 'email', 'mobileNumber', 'dob', 'gender', 'reservationCategory', 'otpVerified', 'otpChannel', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          isValidTimestamp(incoming().updatedAt) &&
                          isValidUserPrivateInfo(incoming());
@@ -269,7 +355,7 @@ service cloud.firestore {
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'email', 'mobileNumber', 'dob', 'gender', 'reservationCategory', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'email', 'mobileNumber', 'dob', 'gender', 'reservationCategory', 'otpVerified', 'otpChannel', 'updatedAt']);
 
         allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
       }
@@ -312,7 +398,7 @@ service cloud.firestore {
                          isOwner(userId) &&
                          incoming().userId == request.auth.uid &&
                          incoming().keys().hasAll(['userId', 'activityType', 'distanceMeters', 'durationSeconds', 'paceSecPerKm', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'activityType', 'distanceMeters', 'durationSeconds', 'paceSecPerKm', 'notes', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'activityType', 'distanceMeters', 'distanceCentimeters', 'durationSeconds', 'paceSecPerKm', 'notes', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          isValidTimestamp(incoming().updatedAt) &&
                          isValidFitnessLog(incoming());
@@ -323,7 +409,7 @@ service cloud.firestore {
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['activityType', 'distanceMeters', 'durationSeconds', 'paceSecPerKm', 'notes', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['activityType', 'distanceMeters', 'distanceCentimeters', 'durationSeconds', 'paceSecPerKm', 'notes', 'updatedAt']);
 
         allow delete: if isValidId(userId) && isValidId(logId) && (isOwner(userId) || isAdmin());
       }
@@ -373,6 +459,33 @@ service cloud.firestore {
         allow delete: if isValidId(userId) && isValidId(topicId) && isOwner(userId);
       }
 
+      // Bookmarked Mock Test Questions for Quick Revision
+      match /saved_questions/{bookmarkId} {
+        allow get: if isValidId(userId) && isValidId(bookmarkId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId);
+
+        allow create: if isValidId(userId) && isValidId(bookmarkId) &&
+                         isOwner(userId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['userId', 'questionId', 'testId', 'testTitle', 'subject', 'questionEn', 'optionsEn', 'optionsGu', 'correctIndices', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'questionId', 'testId', 'testTitle', 'subject', 'topic', 'questionEn', 'questionGu', 'optionsEn', 'optionsGu', 'correctIndices', 'explanationEn', 'explanationGu', 'revisionNote', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidSavedQuestion(incoming());
+
+        allow update: if isValidId(userId) && isValidId(bookmarkId) &&
+                         isOwner(userId) &&
+                         isValidSavedQuestion(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().questionId == existing().questionId &&
+                         incoming().testId == existing().testId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['revisionNote', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(bookmarkId) && isOwner(userId);
+      }
+
       // Razorpay Subscription Orders (client cannot self-verify; only server/admin sets verified)
       match /payment_orders/{orderId} {
         allow get: if isValidId(userId) && isValidId(orderId) && (isOwner(userId) || isAdmin());
@@ -405,6 +518,31 @@ service cloud.firestore {
 
         allow delete: if isValidId(userId) && isValidId(orderId) && isAdmin();
       }
+
+      // Device FCM Push Notification Tokens
+      match /fcm_tokens/{tokenId} {
+        allow get: if isValidId(userId) && isValidId(tokenId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+        allow create: if isValidId(userId) && isValidId(tokenId) &&
+                         isOwner(userId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['userId', 'token', 'platform', 'notificationsEnabled', 'examAlertsEnabled', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'token', 'platform', 'notificationsEnabled', 'examAlertsEnabled', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidFcmToken(incoming());
+
+        allow update: if isValidId(userId) && isValidId(tokenId) &&
+                         isOwner(userId) &&
+                         isValidFcmToken(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['token', 'platform', 'notificationsEnabled', 'examAlertsEnabled', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(tokenId) && (isOwner(userId) || isAdmin());
+      }
     }
 
     // Online Tests Catalog (Admin-managed, client filters published == true)
@@ -431,9 +569,22 @@ service cloud.firestore {
       allow delete: if isValidId(testId) && isAdmin();
 
       match /questions/{questionId} {
-        allow get: if isValidId(testId) && isValidId(questionId) && isSignedIn() && (existing().published == true || isAdmin());
+        function isPaidOrAdmin() {
+          return isAdmin() || (
+            exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.subscriptionTier != 'free'
+          );
+        }
+        function canReadTestQuestions() {
+          return isAdmin() ||
+            !exists(/databases/$(database)/documents/tests/$(testId)) ||
+            get(/databases/$(database)/documents/tests/$(testId)).data.premium != true ||
+            isPaidOrAdmin();
+        }
+
+        allow get: if isValidId(testId) && isValidId(questionId) && isSignedIn() && (existing().published == true || isAdmin()) && canReadTestQuestions();
         allow list: if isValidId(testId) && isSignedIn() && (
-          (existing().published == true && existing().testId == testId) || isAdmin()
+          (existing().published == true && existing().testId == testId && canReadTestQuestions()) || isAdmin()
         );
 
         allow create: if isValidId(testId) && isValidId(questionId) &&
@@ -486,6 +637,71 @@ service cloud.firestore {
                        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
 
       allow delete: if isValidId(roomId) && isValidId(messageId) && isSignedIn() && (existing().authorId == request.auth.uid || isAdmin());
+    }
+
+    // Community Forum Threads (Questions & Study Tips)
+    match /forum_threads/{threadId} {
+      allow get: if isValidId(threadId) && isSignedIn() && (existing().status == 'active' || isAdmin());
+      allow list: if isSignedIn() && (existing().status == 'active' || isAdmin());
+
+      allow create: if isValidId(threadId) &&
+                       isSignedIn() &&
+                       incoming().authorId == request.auth.uid &&
+                       incoming().status == 'active' &&
+                       incoming().replyCount == 0 &&
+                       incoming().keys().hasAll(['authorId', 'authorUsername', 'threadType', 'examType', 'subject', 'title', 'body', 'replyCount', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['authorId', 'authorUsername', 'threadType', 'examType', 'subject', 'title', 'body', 'replyCount', 'status', 'createdAt', 'updatedAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       isValidForumThread(incoming());
+
+      allow update: if isValidId(threadId) &&
+                       isSignedIn() &&
+                       isValidForumThread(incoming()) &&
+                       incoming().authorId == existing().authorId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt) && (
+                         (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+                         (isOwner(existing().authorId) &&
+                          incoming().status == existing().status &&
+                          incoming().replyCount == existing().replyCount &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['threadType', 'examType', 'subject', 'title', 'body', 'updatedAt'])) ||
+                         (incoming().status == existing().status &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['replyCount', 'updatedAt']) &&
+                          (incoming().replyCount == existing().replyCount + 1 ||
+                           incoming().replyCount == existing().replyCount - 1))
+                       );
+
+      allow delete: if isValidId(threadId) && isSignedIn() && (existing().authorId == request.auth.uid || isAdmin());
+
+      match /replies/{replyId} {
+        allow get: if isValidId(threadId) && isValidId(replyId) && isSignedIn() && (existing().status == 'active' || isAdmin());
+        allow list: if isValidId(threadId) && isSignedIn() && (
+          (existing().status == 'active' && existing().threadId == threadId) || isAdmin()
+        );
+
+        allow create: if isValidId(threadId) && isValidId(replyId) &&
+                         isSignedIn() &&
+                         incoming().authorId == request.auth.uid &&
+                         incoming().threadId == threadId &&
+                         incoming().status == 'active' &&
+                         incoming().keys().hasAll(['threadId', 'authorId', 'authorUsername', 'body', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['threadId', 'authorId', 'authorUsername', 'body', 'status', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidForumReply(incoming());
+
+        allow update: if isValidId(threadId) && isValidId(replyId) &&
+                         isAdmin() &&
+                         isValidForumReply(incoming()) &&
+                         incoming().authorId == existing().authorId &&
+                         incoming().threadId == existing().threadId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+        allow delete: if isValidId(threadId) && isValidId(replyId) && isSignedIn() && (existing().authorId == request.auth.uid || isAdmin());
+      }
     }
 
     // Moderation Reports
@@ -564,6 +780,30 @@ service cloud.firestore {
                        isValidTimestamp(incoming().createdAt) &&
                        isValidAuditLog(incoming());
       allow update, delete: if false;
+    }
+
+    // Admin Custom Broadcast Notifications (All signed-in users read published == true; Admin manages)
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && (existing().published == true || isAdmin());
+      allow list: if isSignedIn() && (existing().published == true || isAdmin());
+
+      allow create: if isValidId(notificationId) &&
+                       isAdmin() &&
+                       incoming().createdBy == request.auth.uid &&
+                       incoming().keys().hasAll(['title', 'body', 'category', 'targetRoute', 'targetAudience', 'priority', 'published', 'createdBy', 'createdByUsername', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['title', 'body', 'category', 'targetRoute', 'targetAudience', 'priority', 'published', 'createdBy', 'createdByUsername', 'createdAt', 'updatedAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       isValidAcademyNotification(incoming());
+
+      allow update: if isValidId(notificationId) &&
+                       isAdmin() &&
+                       isValidAcademyNotification(incoming()) &&
+                       incoming().createdBy == existing().createdBy &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt);
+
+      allow delete: if isValidId(notificationId) && isAdmin();
     }
   }
 }

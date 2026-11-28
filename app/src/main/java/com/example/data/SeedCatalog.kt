@@ -5,6 +5,7 @@ import com.example.model.CommunityRoom
 import com.example.model.ExamQuestion
 import com.example.model.ExamTestBundle
 import com.example.model.ExamTestRecord
+import com.example.model.ForumThread
 import com.example.model.LeaderboardEntry
 import com.example.model.PhysicalStandardRule
 import com.example.model.RecruitmentNotice
@@ -67,6 +68,52 @@ object SeedCatalog {
         )
     )
 
+    val forumSubjects = listOf(
+        "Indian Constitution",
+        "Law & Policing",
+        "Gujarat GK & History",
+        "Maths & Reasoning",
+        "Gujarati Grammar",
+        "Physical Prep",
+        "General"
+    )
+
+    val sampleForumThreads = listOf(
+        ForumThread(
+            id = "sample_thread_1",
+            authorId = "sample_u1",
+            authorUsername = "aarav_gandhinagar",
+            threadType = "study_tip",
+            examType = "PSI",
+            subject = "Indian Constitution",
+            title = "Quick trick to remember Writs under Article 32 & 226",
+            body = "Use the mnemonic H-M-P-C-Q: Habeas Corpus (produce body), Mandamus (we command), Prohibition (forbid lower court), Certiorari (quash/transfer), Quo-Warranto (by what authority). Revise once before sleeping!",
+            replyCount = 2L
+        ),
+        ForumThread(
+            id = "sample_thread_2",
+            authorId = "sample_u2",
+            authorUsername = "priya_surat",
+            threadType = "question",
+            examType = "LRD",
+            subject = "Physical Prep",
+            title = "How to improve 5000m running pace in the final 2 weeks?",
+            body = "Currently clocking 23m 45s on ground track. Should I focus on 800m interval sprints twice a week or steady 5km tempo runs to reach under 22 minutes?",
+            replyCount = 1L
+        ),
+        ForumThread(
+            id = "sample_thread_3",
+            authorId = "sample_u3",
+            authorUsername = "kiran_rajkot",
+            threadType = "study_tip",
+            examType = "PSI",
+            subject = "Law & Policing",
+            title = "BNS vs IPC mapping checklist for Paper 1",
+            body = "Make a 2-column notebook mapping core offences (Murder 302->103, Theft 378->303, Robbery 392->309) and solve 25 PYQ questions right after each chapter.",
+            replyCount = 0L
+        )
+    )
+
     val sampleLeaderboardEntries = listOf(
         LeaderboardEntry(
             id = "sample_lb_1",
@@ -81,6 +128,30 @@ object SeedCatalog {
             timeConsumedSec = 680L
         ),
         LeaderboardEntry(
+            id = "sample_lb_1b",
+            userId = "sample_u1",
+            username = "aarav_gandhinagar",
+            district = "Gandhinagar",
+            examType = "PSI",
+            testId = "psi_const_01",
+            testTitle = "Indian Constitution & Polity Mock",
+            score = 19.0,
+            accuracyPercent = 96.0,
+            timeConsumedSec = 710L
+        ),
+        LeaderboardEntry(
+            id = "sample_lb_1c",
+            userId = "sample_u1",
+            username = "aarav_gandhinagar",
+            district = "Gandhinagar",
+            examType = "PSI",
+            testId = "psi_law_01",
+            testTitle = "BNS & Policing Practice Set",
+            score = 17.75,
+            accuracyPercent = 91.0,
+            timeConsumedSec = 790L
+        ),
+        LeaderboardEntry(
             id = "sample_lb_2",
             userId = "sample_u2",
             username = "priya_surat",
@@ -93,6 +164,30 @@ object SeedCatalog {
             timeConsumedSec = 745L
         ),
         LeaderboardEntry(
+            id = "sample_lb_2b",
+            userId = "sample_u2",
+            username = "priya_surat",
+            district = "Surat",
+            examType = "PSI",
+            testId = "psi_const_01",
+            testTitle = "Indian Constitution & Polity Mock",
+            score = 18.0,
+            accuracyPercent = 92.0,
+            timeConsumedSec = 760L
+        ),
+        LeaderboardEntry(
+            id = "sample_lb_2c",
+            userId = "sample_u2",
+            username = "priya_surat",
+            district = "Surat",
+            examType = "LRD",
+            testId = "lrd_gk_01",
+            testTitle = "Gujarat GK & History Drill",
+            score = 16.5,
+            accuracyPercent = 87.0,
+            timeConsumedSec = 820L
+        ),
+        LeaderboardEntry(
             id = "sample_lb_3",
             userId = "sample_u3",
             username = "raj_vadodara",
@@ -103,6 +198,102 @@ object SeedCatalog {
             score = 16.25,
             accuracyPercent = 85.0,
             timeConsumedSec = 810L
+        ),
+        LeaderboardEntry(
+            id = "sample_lb_3b",
+            userId = "sample_u3",
+            username = "raj_vadodara",
+            district = "Vadodara",
+            examType = "LRD",
+            testId = "lrd_gk_01",
+            testTitle = "Gujarat GK & History Drill",
+            score = 17.0,
+            accuracyPercent = 88.0,
+            timeConsumedSec = 795L
+        ),
+        LeaderboardEntry(
+            id = "sample_lb_3c",
+            userId = "sample_u3",
+            username = "raj_vadodara",
+            district = "Vadodara",
+            examType = "LRD",
+            testId = "lrd_math_01",
+            testTitle = "Maths & Reasoning Speed Test",
+            score = 15.5,
+            accuracyPercent = 84.0,
+            timeConsumedSec = 840L
+        ),
+        LeaderboardEntry(
+            id = "sample_lb_4",
+            userId = "sample_u4",
+            username = "neha_rajkot",
+            district = "Rajkot",
+            examType = "JAIL_SEPOY",
+            testId = "demo_psi_01",
+            testTitle = "Gujarat Police Mega Demo (20 Qs)",
+            score = 18.25,
+            accuracyPercent = 92.0,
+            timeConsumedSec = 705L
+        ),
+        LeaderboardEntry(
+            id = "sample_lb_4b",
+            userId = "sample_u4",
+            username = "neha_rajkot",
+            district = "Rajkot",
+            examType = "JAIL_SEPOY",
+            testId = "sepoy_guj_01",
+            testTitle = "Gujarati Grammar Full Drill",
+            score = 17.25,
+            accuracyPercent = 89.0,
+            timeConsumedSec = 730L
+        ),
+        LeaderboardEntry(
+            id = "sample_lb_5",
+            userId = "sample_u5",
+            username = "kiran_ahmedabad",
+            district = "Ahmedabad",
+            examType = "GPSC",
+            testId = "gpsc_gs_01",
+            testTitle = "GPSC Class 1-2 Polity Sprint",
+            score = 16.75,
+            accuracyPercent = 86.0,
+            timeConsumedSec = 780L
+        ),
+        LeaderboardEntry(
+            id = "sample_lb_5b",
+            userId = "sample_u5",
+            username = "kiran_ahmedabad",
+            district = "Ahmedabad",
+            examType = "PSI",
+            testId = "demo_psi_01",
+            testTitle = "Gujarat Police Mega Demo (20 Qs)",
+            score = 15.5,
+            accuracyPercent = 82.0,
+            timeConsumedSec = 850L
+        ),
+        LeaderboardEntry(
+            id = "sample_lb_6",
+            userId = "sample_u6",
+            username = "mitesh_bhavnagar",
+            district = "Bhavnagar",
+            examType = "GSSSB",
+            testId = "gsssb_01",
+            testTitle = "GSSSB Reasoning & Current Affairs",
+            score = 15.0,
+            accuracyPercent = 80.0,
+            timeConsumedSec = 860L
+        ),
+        LeaderboardEntry(
+            id = "sample_lb_6b",
+            userId = "sample_u6",
+            username = "mitesh_bhavnagar",
+            district = "Bhavnagar",
+            examType = "GSSSB",
+            testId = "demo_psi_01",
+            testTitle = "Gujarat Police Mega Demo (20 Qs)",
+            score = 14.5,
+            accuracyPercent = 78.0,
+            timeConsumedSec = 890L
         )
     )
 
@@ -575,10 +766,54 @@ object SeedCatalog {
     )
 
     val defaultPhysicalStandards = listOf(
-        PhysicalStandardRule("PSI", "Male", 5000, "25 min max (qualifying/merit per latest rules)", "14 ft (practice target)", "4 ft (practice target)", "Configurable academy reference; verify current GPRB gazette."),
-        PhysicalStandardRule("PSI", "Female", 1600, "9 min 30 sec max (per latest rules)", "10 ft (practice target)", "3 ft (practice target)", "Configurable academy reference; verify current GPRB gazette."),
-        PhysicalStandardRule("LRD", "Male", 5000, "25 min max (qualifying per latest rules)", "13 ft (practice target)", "4 ft (practice target)", "Configurable academy reference; verify current GPRB gazette."),
-        PhysicalStandardRule("LRD", "Female", 1600, "9 min 30 sec max (qualifying per latest rules)", "9 ft (practice target)", "3 ft (practice target)", "Configurable academy reference; verify current GPRB gazette.")
+        PhysicalStandardRule(
+            examType = "PSI",
+            gender = "Male",
+            runDistanceMeters = 5000,
+            maxTimeDisplay = "25 min max (qualifying/merit per latest rules)",
+            longJumpTarget = "14 ft / 4.27m (practice target)",
+            highJumpTarget = "4 ft / 1.22m (practice target)",
+            note = "Configurable academy reference; verify current GPRB gazette.",
+            maxRunTimeSeconds = 1500L,
+            longJumpTargetMeters = 4.27,
+            highJumpTargetMeters = 1.22
+        ),
+        PhysicalStandardRule(
+            examType = "PSI",
+            gender = "Female",
+            runDistanceMeters = 1600,
+            maxTimeDisplay = "9 min 30 sec max (per latest rules)",
+            longJumpTarget = "10 ft / 3.05m (practice target)",
+            highJumpTarget = "3 ft / 0.91m (practice target)",
+            note = "Configurable academy reference; verify current GPRB gazette.",
+            maxRunTimeSeconds = 570L,
+            longJumpTargetMeters = 3.05,
+            highJumpTargetMeters = 0.91
+        ),
+        PhysicalStandardRule(
+            examType = "LRD",
+            gender = "Male",
+            runDistanceMeters = 5000,
+            maxTimeDisplay = "25 min max (qualifying per latest rules)",
+            longJumpTarget = "13 ft / 3.96m (practice target)",
+            highJumpTarget = "4 ft / 1.22m (practice target)",
+            note = "Configurable academy reference; verify current GPRB gazette.",
+            maxRunTimeSeconds = 1500L,
+            longJumpTargetMeters = 3.96,
+            highJumpTargetMeters = 1.22
+        ),
+        PhysicalStandardRule(
+            examType = "LRD",
+            gender = "Female",
+            runDistanceMeters = 1600,
+            maxTimeDisplay = "9 min 30 sec max (per latest rules)",
+            longJumpTarget = "9 ft / 2.74m (practice target)",
+            highJumpTarget = "3 ft / 0.91m (practice target)",
+            note = "Configurable academy reference; verify current GPRB gazette.",
+            maxRunTimeSeconds = 570L,
+            longJumpTargetMeters = 2.74,
+            highJumpTargetMeters = 0.91
+        )
     )
 
     val defaultRecruitments = listOf(
@@ -683,6 +918,20 @@ object SeedCatalog {
                 "Unlimited AI Image Question Solver",
                 "100% Mock Test & Analytics Archive"
             )
+        )
+    )
+
+    val sampleNotifications = listOf(
+        com.example.model.AcademyNotification(
+            id = "sample_welcome",
+            title = "Welcome to Gujarat Police Academy",
+            body = "Practice bilingual PSI & LRD mock tests, track physical running & long jump readiness, and stay updated with official recruitment notices.",
+            category = "announcement",
+            targetRoute = "tests",
+            targetAudience = "all",
+            priority = "normal",
+            published = true,
+            createdByUsername = "Academy Admin"
         )
     )
 }

@@ -5,6 +5,7 @@ import com.example.R
 import com.example.core.LocalAccountProfile
 import com.example.core.OperationType
 import com.example.core.handleFirestoreError
+import com.example.model.AcademyNotification
 import com.example.model.AdminPrivilegeCheck
 import com.example.model.AiConversation
 import com.example.model.AuditLog
@@ -12,10 +13,13 @@ import com.example.model.CommunityMessage
 import com.example.model.ExamQuestion
 import com.example.model.ExamTestRecord
 import com.example.model.FitnessLog
+import com.example.model.ForumReply
+import com.example.model.ForumThread
 import com.example.model.LeaderboardEntry
 import com.example.model.ModerationReport
 import com.example.model.PaymentOrder
 import com.example.model.RecruitmentNotice
+import com.example.model.SavedQuestion
 import com.example.model.SyllabusProgress
 import com.example.model.TestAttempt
 import com.example.model.UserPrivateInfo
@@ -29,6 +33,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
+import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -36,6 +41,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import java.security.MessageDigest
 import java.util.UUID
 
 class AcademyRepository(
@@ -51,6 +57,14 @@ class AcademyRepository(
     private fun requireUserId(): String =
         auth.currentUser?.uid
             ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+
+    private fun requireSafeDocId(rawId: String, label: String): String {
+        val clean = rawId.trim()
+        require(Regex("^[a-zA-Z0-9_-]{1,128}$").matches(clean)) {
+            "Invalid $label identifier."
+        }
+        return clean
+    }
 
     private fun <T> Flow<T>.logFirestoreErrors(op: OperationType, path: String, uid: String): Flow<T> =
         this.catch { error ->
@@ -131,8 +145,30 @@ class AcademyRepository(
         val resolvedDistrict = reg?.district?.trim()?.takeIf { it.length in 2..60 } ?: "Gandhinagar"
         val resolvedFullName = reg?.fullName?.trim()?.ifBlank { null }
             ?: defaultName.ifBlank { resolvedUsername }.take(80)
-        val resolvedEmail = email.ifBlank { reg?.email.orEmpty() }.trim().take(120)
-        val resolvedMobile = reg?.mobileNumber?.trim().orEmpty().take(20)
+        val tokenResult = runCatching { auth.currentUser?.getIdToken(false)?.await() }.getOrNull()
+        val authPhone = auth.currentUser?.phoneNumber.orEmpty().trim().take(20)
+        val authEmail = auth.currentUser?.email.orEmpty().trim().take(120)
+        val isPhoneVerified = authPhone.isNotBlank()
+        val hasEmailOtpClaim = tokenResult?.claims?.get("email_otp_verified") == true
+        val isGoogleVerified = tokenResult?.signInProvider == "google.com" &&
+            (auth.currentUser?.isEmailVerified == true)
+        val resolvedOtpVerified = isPhoneVerified || hasEmailOtpClaim || isGoogleVerified
+        val resolvedOtpChannel = when {
+            isPhoneVerified -> "mobile"
+            hasEmailOtpClaim -> "email"
+            isGoogleVerified -> "google"
+            else -> ""
+        }
+        val resolvedEmail = if ((isGoogleVerified || hasEmailOtpClaim) && authEmail.isNotBlank()) {
+            authEmail
+        } else {
+            email.ifBlank { reg?.email.orEmpty() }.trim().take(120)
+        }
+        val resolvedMobile = if (isPhoneVerified) {
+            authPhone
+        } else {
+            reg?.mobileNumber?.trim()?.takeIf { it.isNotBlank() } ?: authPhone
+        }
         val resolvedDob = reg?.dob?.trim().orEmpty().take(20)
         val resolvedGender = sanitizeGender(reg?.gender ?: "Unspecified")
         val resolvedCategory = sanitizeReservationCategory(reg?.reservationCategory ?: "GENERAL")
@@ -191,22 +227,27 @@ class AcademyRepository(
                     "dob" to resolvedDob,
                     "gender" to resolvedGender,
                     "reservationCategory" to resolvedCategory,
+                    "otpVerified" to resolvedOtpVerified,
+                    "otpChannel" to resolvedOtpChannel,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 privateRef.set(privatePayload).await()
             } else if (reg != null) {
-                privateRef.update(
-                    mapOf(
-                        "fullName" to resolvedFullName,
-                        "email" to resolvedEmail,
-                        "mobileNumber" to resolvedMobile,
-                        "dob" to resolvedDob,
-                        "gender" to resolvedGender,
-                        "reservationCategory" to resolvedCategory,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+                val privateUpdates = mutableMapOf<String, Any>(
+                    "fullName" to resolvedFullName,
+                    "email" to resolvedEmail,
+                    "mobileNumber" to resolvedMobile,
+                    "dob" to resolvedDob,
+                    "gender" to resolvedGender,
+                    "reservationCategory" to resolvedCategory,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (resolvedOtpVerified) {
+                    privateUpdates["otpVerified"] = true
+                    privateUpdates["otpChannel"] = resolvedOtpChannel
+                }
+                privateRef.update(privateUpdates).await()
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -365,7 +406,7 @@ class AcademyRepository(
                 "testTitle" to attempt.testTitle.take(140),
                 "score" to attempt.obtainedMarks,
                 "accuracyPercent" to attempt.accuracyPercent.coerceIn(0.0, 100.0),
-                "timeConsumedSec" to attempt.timeConsumedSec.coerceAtLeast(1L),
+                "timeConsumedSec" to attempt.timeConsumedSec.coerceAtLeast(5L),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
@@ -440,20 +481,25 @@ class AcademyRepository(
         activityType: String,
         distanceMeters: Long,
         durationSeconds: Long,
-        notes: String
+        notes: String,
+        distanceCentimeters: Long = distanceMeters * 100L
     ): Result<Unit> {
         val uid = requireUserId()
         val logId = "fit_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val path = "users/$uid/fitness_logs/$logId"
         return try {
-            val paceSecPerKm = if (distanceMeters > 0L && durationSeconds > 0L) {
-                ((durationSeconds * 1000.0) / distanceMeters).toLong().coerceIn(0L, 3600L)
+            val resolvedCm = distanceCentimeters.coerceIn(0L, 10_000_000L)
+            val resolvedMeters = if (distanceMeters > 0L) distanceMeters.coerceIn(0L, 100_000L)
+            else ((resolvedCm + 50L) / 100L).coerceIn(0L, 100_000L)
+            val paceSecPerKm = if (resolvedCm > 0L && durationSeconds > 0L) {
+                ((durationSeconds * 100_000.0) / resolvedCm).toLong().coerceIn(0L, 3600L)
             } else 0L
 
             val payload = mapOf(
                 "userId" to uid,
                 "activityType" to activityType,
-                "distanceMeters" to distanceMeters.coerceIn(0L, 100_000L),
+                "distanceMeters" to resolvedMeters,
+                "distanceCentimeters" to resolvedCm,
                 "durationSeconds" to durationSeconds.coerceIn(0L, 86_400L),
                 "paceSecPerKm" to paceSecPerKm,
                 "notes" to notes.trim().take(400),
@@ -472,14 +518,15 @@ class AcademyRepository(
 
     suspend fun deleteFitnessLog(logId: String): Result<Unit> {
         val uid = requireUserId()
-        val path = "users/$uid/fitness_logs/$logId"
         return try {
+            val safeLogId = requireSafeDocId(logId, "fitness log")
+            val path = "users/$uid/fitness_logs/$safeLogId"
             db.document(path).delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
+            handleFirestoreError(e, OperationType.DELETE, "users/$uid/fitness_logs")
             Result.failure(e)
         }
     }
@@ -548,8 +595,9 @@ class AcademyRepository(
         bookmarked: Boolean
     ): Result<Unit> {
         val uid = requireUserId()
-        val path = "users/$uid/syllabus_progress/$topicId"
         return try {
+            val safeTopicId = requireSafeDocId(topicId, "syllabus topic")
+            val path = "users/$uid/syllabus_progress/$safeTopicId"
             val ref = db.document(path)
             val existing = ref.get().await()
             if (existing.exists()) {
@@ -578,7 +626,102 @@ class AcademyRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, path)
+            handleFirestoreError(e, OperationType.WRITE, "users/$uid/syllabus_progress")
+            Result.failure(e)
+        }
+    }
+
+    fun savedQuestionDocId(testId: String, questionId: String): String {
+        val safeTestId = requireSafeDocId(testId, "test")
+        val safeQuestionId = requireSafeDocId(questionId, "question")
+        return "${safeTestId.take(60)}__${safeQuestionId.take(60)}"
+    }
+
+    fun observeSavedQuestions(userId: String): Flow<List<SavedQuestion>> = flow {
+        val path = "users/$userId/saved_questions"
+        emitAll(
+            db.collection("users").document(userId).collection("saved_questions")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .snapshots()
+                .map { it.toObjects(SavedQuestion::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                .logFirestoreErrors(OperationType.LIST, path, userId)
+        )
+    }
+
+    suspend fun saveQuestionBookmark(
+        testId: String,
+        testTitle: String,
+        question: ExamQuestion,
+        revisionNote: String = ""
+    ): Result<Unit> {
+        val uid = requireUserId()
+        return try {
+            val safeTestId = requireSafeDocId(testId.ifBlank { question.testId.ifBlank { "demo_test" } }, "test")
+            val safeQuestionId = requireSafeDocId(question.id, "question")
+            val bookmarkId = savedQuestionDocId(safeTestId, safeQuestionId)
+            val path = "users/$uid/saved_questions/$bookmarkId"
+            val normalizedEn = (question.optionsEn + listOf("", "", "", "")).take(4)
+            val normalizedGu = (question.optionsGu.ifEmpty { normalizedEn } + listOf("", "", "", "")).take(4)
+            val validCorrect = question.correctIndices.filter { it in 0..3 }.ifEmpty { listOf(0) }.take(4)
+            val payload = mapOf(
+                "userId" to uid,
+                "questionId" to safeQuestionId,
+                "testId" to safeTestId,
+                "testTitle" to testTitle.trim().ifBlank { "Mock Test" }.take(140),
+                "subject" to question.subject.trim().ifBlank { "General Knowledge" }.take(80),
+                "topic" to question.topic.trim().take(80),
+                "questionEn" to question.questionEn.trim().ifBlank { "Question" }.take(2000),
+                "questionGu" to question.questionGu.trim().take(2000),
+                "optionsEn" to normalizedEn,
+                "optionsGu" to normalizedGu,
+                "correctIndices" to validCorrect,
+                "explanationEn" to question.explanationEn.trim().take(2000),
+                "explanationGu" to question.explanationGu.trim().take(2000),
+                "revisionNote" to revisionNote.trim().take(500),
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.document(path).set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "users/$uid/saved_questions")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun removeQuestionBookmark(bookmarkId: String): Result<Unit> {
+        val uid = requireUserId()
+        return try {
+            val safeBookmarkId = requireSafeDocId(bookmarkId, "saved question")
+            val path = "users/$uid/saved_questions/$safeBookmarkId"
+            db.document(path).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, "users/$uid/saved_questions")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateQuestionRevisionNote(bookmarkId: String, revisionNote: String): Result<Unit> {
+        val uid = requireUserId()
+        return try {
+            val safeBookmarkId = requireSafeDocId(bookmarkId, "saved question")
+            val path = "users/$uid/saved_questions/$safeBookmarkId"
+            db.document(path).update(
+                mapOf(
+                    "revisionNote" to revisionNote.trim().take(500),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "users/$uid/saved_questions")
             Result.failure(e)
         }
     }
@@ -605,15 +748,16 @@ class AcademyRepository(
     ): Result<Unit> {
         val uid = requireUserId()
         val msgId = "msg_${UUID.randomUUID().toString().replace("-", "").take(12)}"
-        val path = "community_rooms/$roomId/messages/$msgId"
         return try {
+            val safeRoomId = requireSafeDocId(roomId, "community room")
+            val path = "community_rooms/$safeRoomId/messages/$msgId"
             val cleaned = text.trim()
             require(cleaned.isNotBlank() && cleaned.length <= 1000) { "Message must be 1-1000 characters." }
             require(!cleaned.contains(Regex("https?://|www\\.", RegexOption.IGNORE_CASE))) {
                 "External links are not permitted in community rooms."
             }
             val payload = mapOf(
-                "roomId" to roomId,
+                "roomId" to safeRoomId,
                 "authorId" to uid,
                 "authorUsername" to authorUsername.ifBlank { "cadet" }.take(30),
                 "text" to cleaned,
@@ -626,21 +770,23 @@ class AcademyRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
+            handleFirestoreError(e, OperationType.CREATE, "community_rooms/$roomId/messages")
             Result.failure(e)
         }
     }
 
     suspend fun deleteOwnMessage(roomId: String, messageId: String): Result<Unit> {
         requireUserId()
-        val path = "community_rooms/$roomId/messages/$messageId"
         return try {
+            val safeRoomId = requireSafeDocId(roomId, "community room")
+            val safeMsgId = requireSafeDocId(messageId, "message")
+            val path = "community_rooms/$safeRoomId/messages/$safeMsgId"
             db.document(path).delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
+            handleFirestoreError(e, OperationType.DELETE, "community_rooms/messages")
             Result.failure(e)
         }
     }
@@ -669,6 +815,183 @@ class AcademyRepository(
         }
     }
 
+    fun observeForumThreads(userId: String): Flow<List<ForumThread>> = flow {
+        val path = "forum_threads"
+        emitAll(
+            db.collection("forum_threads")
+                .whereEqualTo("status", "active")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(ForumThread::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt?.seconds ?: Long.MAX_VALUE }
+                }
+                .logFirestoreErrors(OperationType.LIST, path, userId)
+        )
+    }
+
+    fun observeForumReplies(threadId: String, userId: String): Flow<List<ForumReply>> = flow {
+        val safeThreadId = requireSafeDocId(threadId, "forum thread")
+        val path = "forum_threads/$safeThreadId/replies"
+        emitAll(
+            db.collection("forum_threads").document(safeThreadId).collection("replies")
+                .whereEqualTo("threadId", safeThreadId)
+                .whereEqualTo("status", "active")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(ForumReply::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedBy { it.createdAt?.seconds ?: Long.MAX_VALUE }
+                }
+                .logFirestoreErrors(OperationType.LIST, path, userId)
+        )
+    }
+
+    suspend fun createForumThread(
+        authorUsername: String,
+        threadType: String,
+        examType: String,
+        subject: String,
+        title: String,
+        body: String
+    ): Result<Unit> {
+        val uid = requireUserId()
+        val threadId = "thr_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val path = "forum_threads/$threadId"
+        return try {
+            val cleanType = if (threadType in setOf("question", "study_tip")) threadType else "question"
+            val cleanExam = if (examType in setOf("PSI", "LRD", "JAIL_SEPOY", "GPSC", "GSSSB", "ALL")) examType else "PSI"
+            val cleanSubject = subject.trim().ifBlank { "General" }.take(80)
+            require(cleanSubject.length >= 2) { "Subject must be at least 2 characters." }
+            val cleanTitle = title.trim()
+            require(cleanTitle.length in 5..140) { "Title must be 5 to 140 characters." }
+            require(!cleanTitle.contains(Regex("https?://|www\\.", RegexOption.IGNORE_CASE))) {
+                "External links are not permitted in forum titles."
+            }
+            val cleanBody = body.trim()
+            require(cleanBody.length in 10..3000) { "Post details must be 10 to 3000 characters." }
+            require(!cleanBody.contains(Regex("https?://|www\\.", RegexOption.IGNORE_CASE))) {
+                "External links are not permitted in forum posts."
+            }
+            val cleanUsername = authorUsername.trim().ifBlank { "cadet" }.let {
+                if (it.length < 2) "cadet_$it" else it
+            }.take(30)
+
+            val payload = mapOf(
+                "authorId" to uid,
+                "authorUsername" to cleanUsername,
+                "threadType" to cleanType,
+                "examType" to cleanExam,
+                "subject" to cleanSubject,
+                "title" to cleanTitle,
+                "body" to cleanBody,
+                "replyCount" to 0L,
+                "status" to "active",
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.document(path).set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteForumThread(threadId: String): Result<Unit> {
+        requireUserId()
+        return try {
+            val safeThreadId = requireSafeDocId(threadId, "forum thread")
+            val path = "forum_threads/$safeThreadId"
+            db.document(path).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, "forum_threads")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun postForumReply(
+        threadId: String,
+        authorUsername: String,
+        body: String
+    ): Result<Unit> {
+        val uid = requireUserId()
+        val replyId = "rep_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        return try {
+            val safeThreadId = requireSafeDocId(threadId, "forum thread")
+            val cleanBody = body.trim()
+            require(cleanBody.length in 2..1500) { "Reply must be 2 to 1500 characters." }
+            require(!cleanBody.contains(Regex("https?://|www\\.", RegexOption.IGNORE_CASE))) {
+                "External links are not permitted in forum replies."
+            }
+            val cleanUsername = authorUsername.trim().ifBlank { "cadet" }.let {
+                if (it.length < 2) "cadet_$it" else it
+            }.take(30)
+
+            val threadRef = db.collection("forum_threads").document(safeThreadId)
+            val replyRef = threadRef.collection("replies").document(replyId)
+            val batch = db.batch()
+            batch.set(
+                replyRef,
+                mapOf(
+                    "threadId" to safeThreadId,
+                    "authorId" to uid,
+                    "authorUsername" to cleanUsername,
+                    "body" to cleanBody,
+                    "status" to "active",
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.update(
+                threadRef,
+                mapOf(
+                    "replyCount" to FieldValue.increment(1L),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "forum_threads/$threadId/replies")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteForumReply(threadId: String, replyId: String): Result<Unit> {
+        requireUserId()
+        return try {
+            val safeThreadId = requireSafeDocId(threadId, "forum thread")
+            val safeReplyId = requireSafeDocId(replyId, "forum reply")
+            val threadRef = db.collection("forum_threads").document(safeThreadId)
+            val replyRef = threadRef.collection("replies").document(safeReplyId)
+            val currentCount = runCatching { threadRef.get().await().getLong("replyCount") ?: 0L }.getOrDefault(0L)
+            val batch = db.batch()
+            batch.delete(replyRef)
+            if (currentCount > 0L) {
+                batch.update(
+                    threadRef,
+                    mapOf(
+                        "replyCount" to FieldValue.increment(-1L),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, "forum_threads/$threadId/replies")
+            Result.failure(e)
+        }
+    }
+
     fun observeLeaderboard(examType: String, userId: String): Flow<List<LeaderboardEntry>> = flow {
         val path = "leaderboard"
         emitAll(
@@ -683,6 +1006,20 @@ class AcademyRepository(
         )
     }
 
+    fun observeAllLeaderboardEntries(userId: String): Flow<List<LeaderboardEntry>> = flow {
+        val path = "leaderboard"
+        val allowedExams = listOf("PSI", "LRD", "JAIL_SEPOY", "GPSC", "GSSSB")
+        emitAll(
+            db.collection("leaderboard")
+                .whereIn("examType", allowedExams)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(LeaderboardEntry::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                .logFirestoreErrors(OperationType.LIST, path, userId)
+        )
+    }
+
     fun observeRecruitments(userId: String): Flow<List<RecruitmentNotice>> = flow {
         val path = "recruitments"
         emitAll(
@@ -690,6 +1027,20 @@ class AcademyRepository(
                 .whereEqualTo("published", true)
                 .snapshots()
                 .map { it.toObjects(RecruitmentNotice::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                .logFirestoreErrors(OperationType.LIST, path, userId)
+        )
+    }
+
+    fun observeAcademyNotifications(userId: String): Flow<List<AcademyNotification>> = flow {
+        val path = "notifications"
+        emitAll(
+            db.collection("notifications")
+                .whereEqualTo("published", true)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(AcademyNotification::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt?.seconds ?: Long.MAX_VALUE }
+                }
                 .logFirestoreErrors(OperationType.LIST, path, userId)
         )
     }
@@ -916,6 +1267,100 @@ class AcademyRepository(
         }
     }
 
+    suspend fun adminFetchNotifications(): Result<List<AcademyNotification>> {
+        requireUserId()
+        return try {
+            val snap = db.collection("notifications").get().await()
+            val list = snap.toObjects(AcademyNotification::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                .sortedByDescending { it.createdAt?.seconds ?: Long.MAX_VALUE }
+            Result.success(list)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, "notifications")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminSendCustomNotification(
+        title: String,
+        body: String,
+        category: String,
+        targetRoute: String,
+        targetAudience: String = "all",
+        priority: String = "normal",
+        senderUsername: String = "Academy Admin"
+    ): Result<Unit> {
+        val uid = requireUserId()
+        val email = auth.currentUser?.email ?: "admin"
+        val notifId = "ntf_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val path = "notifications/$notifId"
+        return try {
+            val cleanTitle = title.trim()
+            require(cleanTitle.length in 3..120) { "Notification title must be 3 to 120 characters." }
+            val cleanBody = body.trim()
+            require(cleanBody.length in 5..600) { "Notification message must be 5 to 600 characters." }
+            val cleanCategory = if (category in setOf("announcement", "mock_test", "exam_result", "recruitment", "subscription")) {
+                category
+            } else {
+                "announcement"
+            }
+            val cleanRoute = if (targetRoute in setOf("dashboard", "tests", "recruitments", "forum", "saved", "subscription", "profile")) {
+                targetRoute
+            } else {
+                "dashboard"
+            }
+            val cleanAudience = if (targetAudience in setOf("all", "free", "pro", "psi", "lrd")) {
+                targetAudience
+            } else {
+                "all"
+            }
+            val cleanPriority = if (priority in setOf("normal", "high")) priority else "normal"
+            val cleanSender = senderUsername.trim().ifBlank { "Academy Admin" }.let {
+                if (it.length < 2) "Academy Admin" else it
+            }.take(40)
+
+            val payload = mapOf(
+                "title" to cleanTitle,
+                "body" to cleanBody,
+                "category" to cleanCategory,
+                "targetRoute" to cleanRoute,
+                "targetAudience" to cleanAudience,
+                "priority" to cleanPriority,
+                "published" to true,
+                "createdBy" to uid,
+                "createdByUsername" to cleanSender,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.document(path).set(payload).await()
+            writeAuditLog(uid, email, "SEND_NOTIFICATION", notifId, "Broadcast [$cleanCategory/$cleanAudience]: $cleanTitle")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminDeleteNotification(notificationId: String): Result<Unit> {
+        val uid = requireUserId()
+        val email = auth.currentUser?.email ?: "admin"
+        return try {
+            val safeId = requireSafeDocId(notificationId, "notification")
+            val path = "notifications/$safeId"
+            db.document(path).delete().await()
+            writeAuditLog(uid, email, "DELETE_NOTIFICATION", safeId, "Deleted broadcast notification $safeId")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, "notifications/$notificationId")
+            Result.failure(e)
+        }
+    }
+
     fun observePaymentOrders(userId: String): Flow<List<PaymentOrder>> = flow {
         val path = "users/$userId/payment_orders"
         emitAll(
@@ -930,8 +1375,9 @@ class AcademyRepository(
 
     suspend fun markOrderPendingVerification(orderId: String, paymentId: String): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
-        val path = "users/$uid/payment_orders/$orderId"
         return try {
+            val safeOrderId = requireSafeDocId(orderId, "payment order")
+            val path = "users/$uid/payment_orders/$safeOrderId"
             db.document(path).update(
                 mapOf(
                     "razorpayPaymentId" to paymentId.take(128),
@@ -943,15 +1389,16 @@ class AcademyRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
+            handleFirestoreError(e, OperationType.UPDATE, "users/$uid/payment_orders")
             Result.failure(e)
         }
     }
 
     suspend fun markOrderFailed(orderId: String): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
-        val path = "users/$uid/payment_orders/$orderId"
         return try {
+            val safeOrderId = requireSafeDocId(orderId, "payment order")
+            val path = "users/$uid/payment_orders/$safeOrderId"
             db.document(path).update(
                 mapOf(
                     "status" to "failed",
@@ -962,8 +1409,83 @@ class AcademyRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
+            handleFirestoreError(e, OperationType.UPDATE, "users/$uid/payment_orders")
             Result.failure(e)
+        }
+    }
+
+    suspend fun registerFcmToken(
+        token: String,
+        notificationsEnabled: Boolean,
+        examAlertsEnabled: Boolean
+    ): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+        val cleanToken = token.trim()
+        if (cleanToken.length !in 10..512) {
+            return Result.failure(IllegalArgumentException("Invalid FCM token length"))
+        }
+        val hash = MessageDigest.getInstance("SHA-256")
+            .digest(cleanToken.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+            .take(24)
+        val docId = "fcm_$hash"
+        val docRef = db.collection("users").document(uid).collection("fcm_tokens").document(docId)
+        return try {
+            val snap = docRef.get().await()
+            if (snap.exists()) {
+                docRef.update(
+                    mapOf(
+                        "token" to cleanToken,
+                        "platform" to "android",
+                        "notificationsEnabled" to notificationsEnabled,
+                        "examAlertsEnabled" to examAlertsEnabled,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                docRef.set(
+                    mapOf(
+                        "userId" to uid,
+                        "token" to cleanToken,
+                        "platform" to "android",
+                        "notificationsEnabled" to notificationsEnabled,
+                        "examAlertsEnabled" to examAlertsEnabled,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun syncFcmSubscriptions(
+        notificationsEnabled: Boolean,
+        examAlertsEnabled: Boolean
+    ) {
+        runCatching {
+            val messaging = FirebaseMessaging.getInstance()
+            val token = messaging.token.await()
+            registerFcmToken(
+                token = token,
+                notificationsEnabled = notificationsEnabled,
+                examAlertsEnabled = examAlertsEnabled
+            )
+            if (notificationsEnabled && examAlertsEnabled) {
+                messaging.subscribeToTopic("mock_tests").await()
+            } else {
+                messaging.unsubscribeFromTopic("mock_tests").await()
+            }
+            if (notificationsEnabled) {
+                messaging.subscribeToTopic("academy_announcements").await()
+            } else {
+                messaging.unsubscribeFromTopic("academy_announcements").await()
+            }
         }
     }
 

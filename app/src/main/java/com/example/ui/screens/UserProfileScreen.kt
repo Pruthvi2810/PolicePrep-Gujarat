@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -26,9 +30,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -62,6 +68,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -76,6 +83,7 @@ import com.example.data.SeedCatalog
 import com.example.model.TargetExam
 import com.example.model.UserPrivateInfo
 import com.example.model.UserProfile
+import com.example.notifications.AcademyNotificationHelper
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.KhakiGold
 import com.example.ui.theme.MonoFontFamily
@@ -209,6 +217,19 @@ fun UserProfileScreen(
         mutableStateOf(prefs.language)
     }
 
+    val context = LocalContext.current
+    var hasSystemNotificationPermission by remember {
+        mutableStateOf(AcademyNotificationHelper.hasNotificationPermission(context))
+    }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasSystemNotificationPermission = granted
+        if (granted) {
+            onNotificationsToggle(true)
+        }
+    }
+
     val effectivePhotoUrl = profile?.photoUrl?.takeIf { it.isNotBlank() } ?: fallbackPhotoUrl
     val tier = (profile?.subscriptionTier ?: "free").lowercase()
     val tierTitle = when (tier) {
@@ -220,6 +241,13 @@ fun UserProfileScreen(
     }
     val isPaidTier = tier != "free"
     val examEnum = TargetExam.fromCode(profile?.targetExam)
+    val isOtpVerified = privateInfo?.otpVerified == true
+    val otpChannelLabel = when (privateInfo?.otpChannel?.lowercase()) {
+        "mobile" -> "Mobile OTP Verified"
+        "email" -> "Email OTP Verified"
+        "google" -> "Google Verified"
+        else -> if (isOtpVerified) "Verified Cadet" else "Pending Verification"
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -373,6 +401,39 @@ fun UserProfileScreen(
                                 color = Color.White,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             )
+                        }
+                    }
+
+                    if (!isGuestMode) {
+                        Surface(
+                            color = if (isOtpVerified) EmeraldSuccess.copy(alpha = 0.22f) else SaffronPrimary.copy(alpha = 0.2f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .border(
+                                    1.dp,
+                                    if (isOtpVerified) EmeraldSuccess.copy(alpha = 0.65f) else SaffronPrimary.copy(alpha = 0.5f),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .testTag("profile_otp_verified_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.VerifiedUser,
+                                    contentDescription = null,
+                                    tint = if (isOtpVerified) EmeraldSuccess else KhakiGold,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = otpChannelLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
 
@@ -795,8 +856,41 @@ fun UserProfileScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Study & Recruitment Alerts")
-                        Switch(checked = prefs.notificationsEnabled, onCheckedChange = onNotificationsToggle)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Exam Results, Mock Tests & Plan Alerts")
+                            Text(
+                                text = if (hasSystemNotificationPermission) {
+                                    "Push notifications active (FCM)"
+                                } else {
+                                    "Notification permission required for push alerts"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = prefs.notificationsEnabled,
+                            onCheckedChange = { wantEnabled ->
+                                if (wantEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasSystemNotificationPermission) {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    onNotificationsToggle(wantEnabled)
+                                }
+                            },
+                            modifier = Modifier.testTag("profile_notifications_switch")
+                        )
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasSystemNotificationPermission) {
+                        OutlinedButton(
+                            onClick = {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            },
+                            modifier = Modifier.fillMaxWidth().testTag("allow_notifications_permission_button")
+                        ) {
+                            Icon(Icons.Default.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Allow Push Notification Permission")
+                        }
                     }
                     OutlinedButton(onClick = onReplayIntro, modifier = Modifier.fillMaxWidth()) {
                         Text("Replay Police March Launch Intro")

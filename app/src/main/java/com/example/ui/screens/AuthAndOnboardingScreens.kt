@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.app.Activity
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,22 +28,25 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.DirectionsRun
 import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Quiz
+import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenuItem
@@ -62,6 +66,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -89,12 +94,19 @@ import com.example.core.AppLanguage
 import com.example.core.LocalAccountProfile
 import com.example.core.localized
 import com.example.data.GoogleSignInButton
+import com.example.data.MobileOtpDispatchResult
+import com.example.data.OtpAuthRepository
 import com.example.data.SeedCatalog
 import com.example.data.onGoogleSignInClicked
+import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.KhakiGold
+import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.NavyDeep
 import com.example.ui.theme.NavyPrimary
 import com.example.ui.theme.SaffronPrimary
+import com.google.firebase.auth.PhoneAuthProvider
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -299,14 +311,14 @@ fun AuthScreen(
     onLanguageChange: (AppLanguage) -> Unit,
     onAuthSuccess: () -> Unit,
     onSavePendingRegistration: (LocalAccountProfile) -> Unit,
-    onCreateDeviceAccount: (LocalAccountProfile) -> Unit,
     onContinueAsGuest: () -> Unit,
-    onOpenAdminLogin: () -> Unit,
     onReplayIntro: () -> Unit
 ) {
     val context = LocalContext.current
+    val hostActivity = context as? Activity
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
+    val otpRepo = remember { OtpAuthRepository() }
 
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = Sign In, 1 = Create Account
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -332,6 +344,88 @@ fun AuthScreen(
         mutableStateOf(
             initialAccountDraft.gender.takeIf { it in SeedCatalog.genderOptions } ?: "Male"
         )
+    }
+
+    // OTP Verification State
+    var otpChannel by remember { mutableStateOf("mobile") } // "mobile" or "email"
+    var otpStepPending by remember { mutableStateOf(false) }
+    var otpVerificationId by remember { mutableStateOf("") }
+    var otpResendToken by remember { mutableStateOf<PhoneAuthProvider.ForceResendingToken?>(null) }
+    var otpTargetLabel by remember { mutableStateOf("") }
+    var otpCodeInput by remember { mutableStateOf("") }
+    var otpBusy by remember { mutableStateOf(false) }
+    var resendCountdownSec by remember { mutableIntStateOf(0) }
+    var pendingDraft by remember { mutableStateOf<LocalAccountProfile?>(null) }
+
+    LaunchedEffect(otpStepPending, resendCountdownSec) {
+        if (otpStepPending && resendCountdownSec > 0) {
+            delay(1000L)
+            resendCountdownSec -= 1
+        }
+    }
+
+    fun maskTarget(channel: String, target: String): String {
+        return if (channel == "mobile") {
+            val digits = target.filter { it.isDigit() }
+            if (digits.length >= 4) "••••••${digits.takeLast(4)}" else target
+        } else {
+            val parts = target.split("@")
+            if (parts.size == 2 && parts[0].length > 2) {
+                "${parts[0].take(2)}***@${parts[1]}"
+            } else target
+        }
+    }
+
+    fun dispatchOtp(draft: LocalAccountProfile, isResend: Boolean) {
+        if (otpBusy) return
+        scope.launch {
+            otpBusy = true
+            errorMessage = null
+            onSavePendingRegistration(draft.copy(pendingCloudSync = true, otpChannel = otpChannel))
+            pendingDraft = draft
+            if (otpChannel == "mobile") {
+                val act = hostActivity
+                if (act == null) {
+                    otpBusy = false
+                    errorMessage = "Unable to launch SMS verification from this context."
+                    return@launch
+                }
+                val result = otpRepo.sendMobileOtp(
+                    activity = act,
+                    rawPhone = draft.mobileNumber,
+                    resendToken = if (isResend) otpResendToken else null
+                )
+                otpBusy = false
+                result.onSuccess { dispatch ->
+                    when (dispatch) {
+                        is MobileOtpDispatchResult.AutoVerifiedSignedIn -> {
+                            onAuthSuccess()
+                        }
+                        is MobileOtpDispatchResult.CodeSent -> {
+                            otpVerificationId = dispatch.verificationId
+                            otpResendToken = dispatch.resendToken
+                            otpTargetLabel = maskTarget("mobile", dispatch.formattedPhone)
+                            otpStepPending = true
+                            resendCountdownSec = 60
+                            otpCodeInput = ""
+                        }
+                    }
+                }.onFailure { err ->
+                    errorMessage = err.localizedMessage ?: "Failed to send SMS OTP. Check mobile number and network."
+                }
+            } else {
+                val result = otpRepo.sendEmailOtp(draft.email)
+                otpBusy = false
+                result.onSuccess {
+                    otpTargetLabel = maskTarget("email", draft.email)
+                    otpStepPending = true
+                    resendCountdownSec = 60
+                    otpCodeInput = ""
+                }.onFailure { err ->
+                    errorMessage = err.localizedMessage ?: "Failed to send Email OTP."
+                }
+            }
+        }
     }
 
     fun validateAndBuildRegistration(): LocalAccountProfile? {
@@ -831,57 +925,238 @@ fun AuthScreen(
 
                             Spacer(modifier = Modifier.height(4.dp))
 
-                            Button(
-                                onClick = {
-                                    val draft = validateAndBuildRegistration() ?: return@Button
-                                    onSavePendingRegistration(draft)
-                                    onGoogleSignInClicked(
-                                        context = context,
-                                        credentialManager = credentialManager,
-                                        onAuthSuccess = {
-                                            errorMessage = null
-                                            onAuthSuccess()
-                                        },
-                                        onAuthError = { msg -> errorMessage = msg },
-                                        scope = scope
-                                    )
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = SaffronPrimary,
-                                    contentColor = Color.White
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(52.dp)
-                                    .testTag("register_google_submit_button")
-                            ) {
+                            if (!otpStepPending) {
                                 Text(
                                     text = localized(
                                         language,
-                                        "Create Account & Verify with Google",
-                                        "એકાઉન્ટ બનાવો અને Google થી ચકાસો"
+                                        "Verify Genuine Cadet via OTP *",
+                                        "OTP દ્વારા કેડેટ ચકાસણી કરો *"
                                     ),
-                                    fontWeight = FontWeight.Bold
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
                                 )
-                            }
-
-                            OutlinedButton(
-                                onClick = {
-                                    val draft = validateAndBuildRegistration() ?: return@OutlinedButton
-                                    onCreateDeviceAccount(draft.copy(isActive = true))
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("register_local_submit_button")
-                            ) {
-                                Text(
-                                    localized(
-                                        language,
-                                        "Save & Continue on Device (Link Google Later)",
-                                        "ડિવાઇસમાં સાચવો (Google પછીથી લિંક કરો)"
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = otpChannel == "mobile",
+                                        onClick = { otpChannel = "mobile" },
+                                        leadingIcon = { Icon(Icons.Default.Sms, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                        label = { Text("Mobile SMS OTP") },
+                                        modifier = Modifier.weight(1f).testTag("otp_channel_mobile")
                                     )
-                                )
+                                    FilterChip(
+                                        selected = otpChannel == "email",
+                                        onClick = { otpChannel = "email" },
+                                        leadingIcon = { Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                        label = { Text("Email OTP") },
+                                        modifier = Modifier.weight(1f).testTag("otp_channel_email")
+                                    )
+                                }
+
+                                Button(
+                                    onClick = {
+                                        val draft = validateAndBuildRegistration() ?: return@Button
+                                        dispatchOtp(draft = draft, isResend = false)
+                                    },
+                                    enabled = !otpBusy,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = SaffronPrimary,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(52.dp)
+                                        .testTag("send_otp_button")
+                                ) {
+                                    if (otpBusy) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    } else {
+                                        Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = localized(
+                                                language,
+                                                "Send 6-Digit OTP",
+                                                "૬-અંકનો OTP મોકલો"
+                                            ),
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    HorizontalDivider(modifier = Modifier.weight(1f))
+                                    Text(
+                                        text = "  OR  ",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    HorizontalDivider(modifier = Modifier.weight(1f))
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        val draft = validateAndBuildRegistration() ?: return@OutlinedButton
+                                        onSavePendingRegistration(draft.copy(otpChannel = "google"))
+                                        onGoogleSignInClicked(
+                                            context = context,
+                                            credentialManager = credentialManager,
+                                            onAuthSuccess = {
+                                                errorMessage = null
+                                                onAuthSuccess()
+                                            },
+                                            onAuthError = { msg -> errorMessage = msg },
+                                            scope = scope
+                                        )
+                                    },
+                                    enabled = !otpBusy,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("register_google_submit_button")
+                                ) {
+                                    Text(
+                                        text = localized(
+                                            language,
+                                            "Verify & Create with Google",
+                                            "Google થી ચકાસો અને બનાવો"
+                                        ),
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            } else {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, SaffronPrimary.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = EmeraldSuccess)
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = if (otpChannel == "mobile") "Verify Mobile SMS OTP" else "Verify Email OTP",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        Text(
+                                            text = "Enter the 6-digit verification code sent to $otpTargetLabel to activate your cadet profile and access the app.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        OutlinedTextField(
+                                            value = otpCodeInput,
+                                            onValueChange = { raw ->
+                                                otpCodeInput = raw.filter { it.isDigit() }.take(6)
+                                            },
+                                            label = { Text("6-Digit OTP Code *") },
+                                            placeholder = { Text("123456") },
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                            singleLine = true,
+                                            textStyle = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("otp_code_input")
+                                        )
+                                        Button(
+                                            onClick = {
+                                                if (otpBusy) return@Button
+                                                scope.launch {
+                                                    otpBusy = true
+                                                    errorMessage = null
+                                                    val res = if (otpChannel == "mobile") {
+                                                        otpRepo.verifyMobileOtp(otpVerificationId, otpCodeInput)
+                                                    } else {
+                                                        otpRepo.verifyEmailOtpAndSignIn(
+                                                            email = pendingDraft?.email ?: email,
+                                                            otpCode = otpCodeInput,
+                                                            displayName = pendingDraft?.fullName ?: username
+                                                        )
+                                                    }
+                                                    otpBusy = false
+                                                    res.onSuccess {
+                                                        onAuthSuccess()
+                                                    }.onFailure { err ->
+                                                        errorMessage = err.localizedMessage ?: "Invalid or expired OTP code."
+                                                    }
+                                                }
+                                            },
+                                            enabled = otpCodeInput.length == 6 && !otpBusy,
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = EmeraldSuccess,
+                                                contentColor = Color.White
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(50.dp)
+                                                .testTag("verify_otp_submit_button")
+                                        ) {
+                                            if (otpBusy) {
+                                                CircularProgressIndicator(
+                                                    color = Color.White,
+                                                    strokeWidth = 2.dp,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = localized(
+                                                        language,
+                                                        "Verify OTP & Access App",
+                                                        "OTP ચકાસો અને પ્રવેશ કરો"
+                                                    ),
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            TextButton(
+                                                onClick = {
+                                                    otpStepPending = false
+                                                    otpCodeInput = ""
+                                                    errorMessage = null
+                                                },
+                                                enabled = !otpBusy,
+                                                modifier = Modifier.testTag("otp_edit_details_button")
+                                            ) {
+                                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Edit Details")
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    val draft = pendingDraft ?: validateAndBuildRegistration() ?: return@TextButton
+                                                    dispatchOtp(draft = draft, isResend = true)
+                                                },
+                                                enabled = resendCountdownSec == 0 && !otpBusy,
+                                                modifier = Modifier.testTag("resend_otp_button")
+                                            ) {
+                                                Text(
+                                                    if (resendCountdownSec > 0) "Resend (${resendCountdownSec}s)"
+                                                    else "Resend OTP"
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -918,28 +1193,6 @@ fun AuthScreen(
                                 language,
                                 "Continue as Guest (Limited Access)",
                                 "ગેસ્ટ તરીકે પ્રવેશ કરો (મર્યાદિત ઍક્સેસ)"
-                            )
-                        )
-                    }
-
-                    OutlinedButton(
-                        onClick = onOpenAdminLogin,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("admin_portal_login_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.AdminPanelSettings,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            localized(
-                                language,
-                                "Admin Portal Sign-In",
-                                "એડમિન પોર્ટલ સાઇન-ઇન"
                             )
                         )
                     }

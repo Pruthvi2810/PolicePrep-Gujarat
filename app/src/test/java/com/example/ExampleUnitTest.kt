@@ -4,12 +4,28 @@ import com.example.core.LocalAccountProfile
 import com.example.data.RazorpayCheckoutOutcome
 import com.example.data.SeedCatalog
 import com.example.model.AdminPrivilegeCheck
+import com.example.model.FitnessLog
+import com.example.model.LeaderboardEntry
 import com.example.model.PaymentOrder
 import com.example.model.TargetExam
+import com.example.model.TestAttempt
+import com.example.model.aggregateToppersStandings
+import com.example.notifications.AcademyNotificationHelper
+import com.example.ui.components.TimerUrgency
+import com.example.ui.components.computeTimeProgress
+import com.example.ui.components.formatExamTimer
+import com.example.ui.components.resolveTimerUrgency
+import com.example.ui.screens.PERFORMANCE_TREND_WINDOWS
+import com.example.ui.screens.evaluateLongJumpReadiness
+import com.example.ui.screens.evaluateRunningReadiness
+import com.example.ui.screens.filterAttemptsForWindow
+import com.example.ui.screens.formatPointsLabel
+import com.google.firebase.Timestamp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Date
 
 class ExampleUnitTest {
 
@@ -60,6 +76,7 @@ class ExampleUnitTest {
         assertEquals("", account.fullName)
         assertEquals("", account.contact)
         assertEquals("PSI", account.targetExam)
+        assertFalse(account.otpVerified)
         assertFalse(LocalAccountProfile().isActive)
     }
 
@@ -100,5 +117,132 @@ class ExampleUnitTest {
             signature = "sig_xyz"
         )
         assertEquals("order_test123", success.orderId)
+    }
+
+    @Test
+    fun performanceTrends_filtersWindowsAndComputesPercentagesAccurately() {
+        assertEquals(listOf(2, 7, 15, 30, 60), PERFORMANCE_TREND_WINDOWS)
+        val nowMs = 1_750_000_000_000L
+        val dayMs = 86_400_000L
+        val attempts = listOf(
+            TestAttempt(id = "a1", testTitle = "1D", totalMarks = 100.0, obtainedMarks = 80.0, createdAt = Timestamp(Date(nowMs - 1 * dayMs))),
+            TestAttempt(id = "a5", testTitle = "5D", totalMarks = 100.0, obtainedMarks = 70.0, createdAt = Timestamp(Date(nowMs - 5 * dayMs))),
+            TestAttempt(id = "a12", testTitle = "12D", totalMarks = 20.0, obtainedMarks = 15.0, createdAt = Timestamp(Date(nowMs - 12 * dayMs))),
+            TestAttempt(id = "a25", testTitle = "25D", totalMarks = 100.0, obtainedMarks = 60.0, createdAt = Timestamp(Date(nowMs - 25 * dayMs))),
+            TestAttempt(id = "a45", testTitle = "45D", totalMarks = 100.0, obtainedMarks = 50.0, createdAt = Timestamp(Date(nowMs - 45 * dayMs))),
+            TestAttempt(id = "a75", testTitle = "75D", totalMarks = 100.0, obtainedMarks = 40.0, createdAt = Timestamp(Date(nowMs - 75 * dayMs)))
+        )
+
+        assertEquals(listOf("a1"), filterAttemptsForWindow(attempts, 2, nowMs).map { it.attempt.id })
+        assertEquals(listOf("a5", "a1"), filterAttemptsForWindow(attempts, 7, nowMs).map { it.attempt.id })
+        assertEquals(listOf("a12", "a5", "a1"), filterAttemptsForWindow(attempts, 15, nowMs).map { it.attempt.id })
+        assertEquals(listOf("a25", "a12", "a5", "a1"), filterAttemptsForWindow(attempts, 30, nowMs).map { it.attempt.id })
+        assertEquals(listOf("a45", "a25", "a12", "a5", "a1"), filterAttemptsForWindow(attempts, 60, nowMs).map { it.attempt.id })
+
+        val a12Point = filterAttemptsForWindow(attempts, 15, nowMs).first()
+        assertEquals(75.0, a12Point.percentScore, 0.001)
+    }
+
+    @Test
+    fun notificationHelper_mapsChannelsAndRoutes() {
+        assertEquals(
+            AcademyNotificationHelper.CHANNEL_EXAM_RESULTS,
+            AcademyNotificationHelper.channelForType(AcademyNotificationHelper.TYPE_EXAM_RESULT)
+        )
+        assertEquals(
+            AcademyNotificationHelper.CHANNEL_SUBSCRIPTIONS,
+            AcademyNotificationHelper.channelForType(AcademyNotificationHelper.TYPE_SUBSCRIPTION_STATUS)
+        )
+        assertEquals(
+            AcademyNotificationHelper.CHANNEL_MOCK_TESTS,
+            AcademyNotificationHelper.channelForType(AcademyNotificationHelper.TYPE_MOCK_TEST)
+        )
+        assertEquals(
+            "subscription",
+            AcademyNotificationHelper.defaultRouteForType(AcademyNotificationHelper.TYPE_SUBSCRIPTION_STATUS)
+        )
+    }
+
+    @Test
+    fun fitnessLog_andRecruitmentReadiness_evaluateRunningAndLongJump() {
+        val legacyRun = FitnessLog(activityType = "running", distanceMeters = 5000L, durationSeconds = 1480L)
+        assertEquals(500_000L, legacyRun.effectiveDistanceCm)
+        assertEquals(5000.0, legacyRun.effectiveDistanceMetersDecimal, 0.001)
+
+        val jumpCm = FitnessLog(activityType = "long_jump", distanceMeters = 4L, distanceCentimeters = 435L)
+        assertEquals(435L, jumpCm.effectiveDistanceCm)
+        assertEquals(4.35, jumpCm.effectiveDistanceMetersDecimal, 0.001)
+
+        val psiMale = SeedCatalog.defaultPhysicalStandards.first { it.examType == "PSI" && it.gender == "Male" }
+        val qualifiedRun = evaluateRunningReadiness(listOf(legacyRun), psiMale)
+        assertTrue(qualifiedRun.isQualified)
+        assertEquals(1f, qualifiedRun.progress, 0.001f)
+
+        val slowRun = FitnessLog(activityType = "running", distanceMeters = 5000L, durationSeconds = 1650L)
+        val pendingRun = evaluateRunningReadiness(listOf(slowRun), psiMale)
+        assertFalse(pendingRun.isQualified)
+        assertTrue(pendingRun.progress in 0.8f..0.95f)
+
+        val shortJump = FitnessLog(activityType = "long_jump", distanceMeters = 3L, distanceCentimeters = 385L)
+        val pendingJump = evaluateLongJumpReadiness(listOf(shortJump), psiMale)
+        assertFalse(pendingJump.isQualified)
+        assertTrue(pendingJump.progress in 0.85f..0.95f)
+
+        val qualifiedJump = evaluateLongJumpReadiness(listOf(shortJump, jumpCm), psiMale)
+        assertTrue(qualifiedJump.isQualified)
+        assertEquals(1f, qualifiedJump.progress, 0.001f)
+    }
+
+    @Test
+    fun mockTestTimer_formatsTimeAndResolvesUrgencyStates() {
+        assertEquals("00:00", formatExamTimer(-5L))
+        assertEquals("00:00", formatExamTimer(0L))
+        assertEquals("00:59", formatExamTimer(59L))
+        assertEquals("19:45", formatExamTimer(1185L))
+        assertEquals("01:30:05", formatExamTimer(5405L))
+
+        assertEquals(1.0f, computeTimeProgress(1200L, 1200L), 0.001f)
+        assertEquals(0.5f, computeTimeProgress(600L, 1200L), 0.001f)
+        assertEquals(0.0f, computeTimeProgress(0L, 1200L), 0.001f)
+
+        assertEquals(TimerUrgency.NORMAL, resolveTimerUrgency(900L, 1200L))
+        assertEquals(TimerUrgency.WARNING, resolveTimerUrgency(240L, 1200L))
+        assertEquals(TimerUrgency.WARNING, resolveTimerUrgency(120L, 1200L))
+        assertEquals(TimerUrgency.CRITICAL, resolveTimerUrgency(60L, 1200L))
+        assertEquals(TimerUrgency.CRITICAL, resolveTimerUrgency(1L, 1200L))
+        assertEquals(TimerUrgency.EXPIRED, resolveTimerUrgency(0L, 1200L))
+    }
+
+    @Test
+    fun toppersLeaderboard_aggregatesCumulativeScoresAndBreaksTies() {
+        val entries = listOf(
+            LeaderboardEntry(id = "e1", userId = "u_aarav", username = "aarav", district = "Gandhinagar", examType = "PSI", score = 18.0, accuracyPercent = 90.0, timeConsumedSec = 500L),
+            LeaderboardEntry(id = "e2", userId = "u_aarav", username = "aarav", district = "Gandhinagar", examType = "PSI", score = 17.5, accuracyPercent = 86.0, timeConsumedSec = 520L),
+            LeaderboardEntry(id = "e3", userId = "u_priya", username = "priya (You)", district = "Surat", examType = "PSI", score = 19.0, accuracyPercent = 95.0, timeConsumedSec = 450L),
+            LeaderboardEntry(id = "e4", userId = "u_priya", username = "priya (You)", district = "Surat", examType = "LRD", score = 19.5, accuracyPercent = 97.0, timeConsumedSec = 430L),
+            LeaderboardEntry(id = "e5", userId = "u_raj", username = "raj", district = "Vadodara", examType = "LRD", score = 19.5, accuracyPercent = 92.0, timeConsumedSec = 490L)
+        )
+
+        val allStandings = aggregateToppersStandings(entries, examFilter = "ALL")
+        assertEquals(3, allStandings.size)
+        assertEquals("u_priya", allStandings[0].userId)
+        assertEquals("priya", allStandings[0].username)
+        assertEquals(38.5, allStandings[0].cumulativeScore, 0.001)
+        assertEquals(2, allStandings[0].testsCompleted)
+        assertEquals(19.5, allStandings[0].bestScore, 0.001)
+        assertEquals(96.0, allStandings[0].avgAccuracyPercent, 0.001)
+
+        assertEquals("u_aarav", allStandings[1].userId)
+        assertEquals(35.5, allStandings[1].cumulativeScore, 0.001)
+
+        val lrdOnly = aggregateToppersStandings(entries, examFilter = "LRD")
+        assertEquals(2, lrdOnly.size)
+        // Both Priya and Raj scored 19.5 in LRD; Priya wins tie-break on higher accuracy (97% > 92%)
+        assertEquals("u_priya", lrdOnly[0].userId)
+        assertEquals("u_raj", lrdOnly[1].userId)
+
+        assertEquals("38", formatPointsLabel(38.0))
+        assertEquals("38.5", formatPointsLabel(38.5))
+        assertEquals("38.75", formatPointsLabel(38.75))
     }
 }

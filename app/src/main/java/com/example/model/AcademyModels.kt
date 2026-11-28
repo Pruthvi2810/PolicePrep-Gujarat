@@ -68,6 +68,8 @@ data class UserPrivateInfo(
     val dob: String = "",
     val gender: String = "Unspecified",
     val reservationCategory: String = "GENERAL",
+    val otpVerified: Boolean = false,
+    val otpChannel: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -152,12 +154,21 @@ data class FitnessLog(
     val userId: String = "",
     val activityType: String = "running",
     val distanceMeters: Long = 0L,
+    val distanceCentimeters: Long = 0L,
     val durationSeconds: Long = 0L,
     val paceSecPerKm: Long = 0L,
     val notes: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
-)
+) {
+    @get:Exclude
+    val effectiveDistanceCm: Long
+        get() = if (distanceCentimeters > 0L) distanceCentimeters else distanceMeters * 100L
+
+    @get:Exclude
+    val effectiveDistanceMetersDecimal: Double
+        get() = effectiveDistanceCm / 100.0
+}
 
 @Keep
 @IgnoreExtraProperties
@@ -229,6 +240,63 @@ data class LeaderboardEntry(
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
+data class TopperStanding(
+    val userId: String = "",
+    val username: String = "",
+    val district: String = "",
+    val primaryExamType: String = "PSI",
+    val cumulativeScore: Double = 0.0,
+    val testsCompleted: Int = 0,
+    val bestScore: Double = 0.0,
+    val avgAccuracyPercent: Double = 0.0,
+    val totalTimeConsumedSec: Long = 0L,
+    val latestTestTitle: String = ""
+)
+
+fun aggregateToppersStandings(
+    entries: List<LeaderboardEntry>,
+    examFilter: String = "ALL"
+): List<TopperStanding> {
+    val normalizedFilter = examFilter.trim().uppercase()
+    val filtered = if (normalizedFilter == "ALL" || normalizedFilter.isBlank()) {
+        entries
+    } else {
+        entries.filter { it.examType.equals(normalizedFilter, ignoreCase = true) }
+    }
+    if (filtered.isEmpty()) return emptyList()
+
+    return filtered
+        .groupBy { entry -> entry.userId.ifBlank { entry.username.lowercase() } }
+        .map { (key, group) ->
+            val orderedByRecent = group.sortedByDescending { it.createdAt?.seconds ?: 0L }
+            val latest = orderedByRecent.first()
+            val primaryExam = if (normalizedFilter != "ALL" && normalizedFilter.isNotBlank()) {
+                normalizedFilter
+            } else {
+                group.groupingBy { it.examType }.eachCount().maxByOrNull { it.value }?.key ?: latest.examType
+            }
+            val cleanName = latest.username.removeSuffix(" (You)").ifBlank { "cadet" }
+            TopperStanding(
+                userId = latest.userId.ifBlank { key },
+                username = cleanName,
+                district = latest.district.ifBlank { "Gandhinagar" },
+                primaryExamType = primaryExam,
+                cumulativeScore = group.sumOf { it.score },
+                testsCompleted = group.size,
+                bestScore = group.maxOfOrNull { it.score } ?: 0.0,
+                avgAccuracyPercent = group.map { it.accuracyPercent }.average().coerceIn(0.0, 100.0),
+                totalTimeConsumedSec = group.sumOf { it.timeConsumedSec.coerceAtLeast(0L) },
+                latestTestTitle = latest.testTitle
+            )
+        }
+        .sortedWith(
+            compareByDescending<TopperStanding> { it.cumulativeScore }
+                .thenByDescending { it.avgAccuracyPercent }
+                .thenByDescending { it.testsCompleted }
+                .thenBy { it.totalTimeConsumedSec }
+        )
+}
+
 @Keep
 @IgnoreExtraProperties
 data class RecruitmentNotice(
@@ -277,7 +345,10 @@ data class PhysicalStandardRule(
     val maxTimeDisplay: String,
     val longJumpTarget: String,
     val highJumpTarget: String,
-    val note: String
+    val note: String,
+    val maxRunTimeSeconds: Long = 1500L,
+    val longJumpTargetMeters: Double = 4.27,
+    val highJumpTargetMeters: Double = 1.22
 )
 
 data class SubscriptionPlan(
@@ -337,6 +408,79 @@ data class PaymentOrder(
     val razorpayOrderId: String = "",
     val razorpayPaymentId: String = "",
     val status: String = "created",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class ForumThread(
+    @DocumentId val id: String = "",
+    val authorId: String = "",
+    val authorUsername: String = "",
+    val threadType: String = "question",
+    val examType: String = "PSI",
+    val subject: String = "General",
+    val title: String = "",
+    val body: String = "",
+    val replyCount: Long = 0L,
+    val status: String = "active",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class ForumReply(
+    @DocumentId val id: String = "",
+    val threadId: String = "",
+    val authorId: String = "",
+    val authorUsername: String = "",
+    val body: String = "",
+    val status: String = "active",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class SavedQuestion(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val questionId: String = "",
+    val testId: String = "",
+    val testTitle: String = "",
+    val subject: String = "",
+    val topic: String = "",
+    val questionEn: String = "",
+    val questionGu: String = "",
+    val optionsEn: List<String> = emptyList(),
+    val optionsGu: List<String> = emptyList(),
+    val correctIndices: List<Int> = emptyList(),
+    val explanationEn: String = "",
+    val explanationGu: String = "",
+    val revisionNote: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    @get:Exclude
+    val correctIndexSet: Set<Int>
+        get() = correctIndices.toSet()
+}
+
+@Keep
+@IgnoreExtraProperties
+data class AcademyNotification(
+    @DocumentId val id: String = "",
+    val title: String = "",
+    val body: String = "",
+    val category: String = "announcement",
+    val targetRoute: String = "dashboard",
+    val targetAudience: String = "all",
+    val priority: String = "normal",
+    val published: Boolean = true,
+    val createdBy: String = "",
+    val createdByUsername: String = "Academy Admin",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )

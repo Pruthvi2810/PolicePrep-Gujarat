@@ -16,23 +16,30 @@ import com.example.data.PaymentCallbackBridge
 import com.example.data.PaymentRepository
 import com.example.data.RazorpayCheckoutOutcome
 import com.example.data.SeedCatalog
+import com.example.model.AcademyNotification
 import com.example.model.AdminAuthState
 import com.example.model.AdminPrivilegeCheck
 import com.example.model.AiConversation
 import com.example.model.AuditLog
 import com.example.model.CommunityMessage
+import com.example.model.ExamQuestion
 import com.example.model.ExamTestBundle
 import com.example.model.ExamTestRecord
 import com.example.model.FitnessLog
+import com.example.model.ForumReply
+import com.example.model.ForumThread
 import com.example.model.LeaderboardEntry
 import com.example.model.ModerationReport
 import com.example.model.PaymentOrder
 import com.example.model.RecruitmentNotice
+import com.example.model.SavedQuestion
 import com.example.model.SubscriptionPlan
 import com.example.model.SyllabusProgress
 import com.example.model.TestAttempt
+import com.example.model.TopperStanding
 import com.example.model.UserPrivateInfo
 import com.example.model.UserProfile
+import com.example.model.aggregateToppersStandings
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -44,6 +51,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -68,6 +76,7 @@ sealed interface AiStreamState {
 }
 
 data class ActiveExamSession(
+    val sessionId: String = UUID.randomUUID().toString(),
     val bundle: ExamTestBundle,
     val currentQuestionIndex: Int = 0,
     val selectedAnswers: Map<String, Set<Int>> = emptyMap(),
@@ -189,6 +198,8 @@ class AcademyViewModel(
     )
     private val _guestAiHistory = MutableStateFlow<UiState<List<AiConversation>>>(UiState.Success(emptyList()))
     private val _guestSyllabusProgress = MutableStateFlow<UiState<List<SyllabusProgress>>>(UiState.Success(emptyList()))
+    private val _guestSavedQuestions = MutableStateFlow<UiState<List<SavedQuestion>>>(UiState.Success(emptyList()))
+    private val _guestForumThreads = MutableStateFlow<UiState<List<ForumThread>>>(UiState.Success(SeedCatalog.sampleForumThreads))
     private val _guestLeaderboard = MutableStateFlow<List<LeaderboardEntry>>(SeedCatalog.sampleLeaderboardEntries)
 
     val userProfile: StateFlow<UiState<UserProfile?>> =
@@ -226,10 +237,55 @@ class AcademyViewModel(
             unwrapFirestoreErrors(repository.observeSyllabusProgress(currentUserId), "syllabus progress")
         } else _guestSyllabusProgress.asStateFlow()
 
+    val savedQuestions: StateFlow<UiState<List<SavedQuestion>>> =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(repository.observeSavedQuestions(currentUserId), "saved questions")
+        } else _guestSavedQuestions.asStateFlow()
+
+    val forumThreads: StateFlow<UiState<List<ForumThread>>> =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(repository.observeForumThreads(currentUserId), "forum threads")
+        } else _guestForumThreads.asStateFlow()
+
+    private val _selectedForumThreadId = MutableStateFlow<String?>(null)
+    val selectedForumThreadId: StateFlow<String?> = _selectedForumThreadId.asStateFlow()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val forumReplies: StateFlow<UiState<List<ForumReply>>> =
+        if (repository != null && currentUserId != null) {
+            _selectedForumThreadId.flatMapLatest { threadId ->
+                if (threadId.isNullOrBlank()) {
+                    flowOf(UiState.Success(emptyList()))
+                } else {
+                    repository.observeForumReplies(threadId, currentUserId)
+                        .map<List<ForumReply>, UiState<List<ForumReply>>> { UiState.Success(it) }
+                        .catch { error ->
+                            val firestoreError = generateSequence(error) { it.cause }
+                                .filterIsInstance<FirebaseFirestoreException>()
+                                .firstOrNull()
+                            if (firestoreError == null && error is CancellationException) throw error
+                            val root = firestoreError ?: error
+                            emit(UiState.Error(root.message ?: "Failed to load replies"))
+                        }
+                }
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = UiState.Success(emptyList())
+            )
+        } else {
+            MutableStateFlow<UiState<List<ForumReply>>>(UiState.Success(emptyList())).asStateFlow()
+        }
+
     val remoteRecruitments: StateFlow<UiState<List<RecruitmentNotice>>> =
         if (repository != null && currentUserId != null) {
             unwrapFirestoreErrors(repository.observeRecruitments(currentUserId), "recruitments")
         } else MutableStateFlow<UiState<List<RecruitmentNotice>>>(UiState.Success(SeedCatalog.defaultRecruitments)).asStateFlow()
+
+    val academyNotifications: StateFlow<UiState<List<AcademyNotification>>> =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(repository.observeAcademyNotifications(currentUserId), "notifications")
+        } else MutableStateFlow<UiState<List<AcademyNotification>>>(UiState.Success(SeedCatalog.sampleNotifications)).asStateFlow()
 
     val paymentOrders: StateFlow<UiState<List<PaymentOrder>>> =
         if (repository != null && currentUserId != null) {
@@ -305,6 +361,49 @@ class AcademyViewModel(
             )
         }
 
+    private val _toppersExamFilter = MutableStateFlow("ALL")
+    val toppersExamFilter: StateFlow<String> = _toppersExamFilter.asStateFlow()
+
+    private val allLeaderboardEntries: StateFlow<UiState<List<LeaderboardEntry>>> =
+        if (repository != null && currentUserId != null) {
+            repository.observeAllLeaderboardEntries(currentUserId)
+                .map<List<LeaderboardEntry>, UiState<List<LeaderboardEntry>>> { UiState.Success(it) }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val root = firestoreError ?: error
+                    emit(UiState.Error(root.message ?: "Failed to load toppers leaderboard"))
+                }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                    initialValue = UiState.Loading
+                )
+        } else {
+            _guestLeaderboard
+                .map<List<LeaderboardEntry>, UiState<List<LeaderboardEntry>>> { UiState.Success(it) }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                    initialValue = UiState.Success(SeedCatalog.sampleLeaderboardEntries)
+                )
+        }
+
+    val topperStandings: StateFlow<UiState<List<TopperStanding>>> =
+        kotlinx.coroutines.flow.combine(allLeaderboardEntries, _toppersExamFilter) { state, examFilter ->
+            when (state) {
+                is UiState.Loading -> UiState.Loading
+                is UiState.Error -> UiState.Error(state.message)
+                is UiState.Success -> UiState.Success(aggregateToppersStandings(state.data, examFilter))
+            }
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = UiState.Loading
+        )
+
     private val _activeExam = MutableStateFlow<ActiveExamSession?>(null)
     val activeExam: StateFlow<ActiveExamSession?> = _activeExam.asStateFlow()
 
@@ -325,6 +424,12 @@ class AcademyViewModel(
     private val _adminAuditLogs = MutableStateFlow<List<AuditLog>>(emptyList())
     val adminAuditLogs: StateFlow<List<AuditLog>> = _adminAuditLogs.asStateFlow()
 
+    private val _adminNotifications = MutableStateFlow<List<AcademyNotification>>(emptyList())
+    val adminNotifications: StateFlow<List<AcademyNotification>> = _adminNotifications.asStateFlow()
+
+    private val _isSendingNotification = MutableStateFlow(false)
+    val isSendingNotification: StateFlow<Boolean> = _isSendingNotification.asStateFlow()
+
     private val _actionBanner = MutableStateFlow<String?>(null)
     val actionBanner: StateFlow<String?> = _actionBanner.asStateFlow()
 
@@ -332,10 +437,7 @@ class AcademyViewModel(
     val adminAuthState: StateFlow<AdminAuthState> = _adminAuthState.asStateFlow()
 
     val isAdminUser: Boolean
-        get() = !isGuestMode && !isLocalAccountMode && (
-            (_adminAuthState.value is AdminAuthState.Authorized) ||
-            currentUserEmail.equals("pruthvi.rr2810@gmail.com", ignoreCase = true)
-        )
+        get() = !isGuestMode && !isLocalAccountMode && (_adminAuthState.value is AdminAuthState.Authorized)
 
     private val isAuthorizedAdminSession: Boolean
         get() = _adminAuthState.value is AdminAuthState.Authorized
@@ -367,6 +469,11 @@ class AcademyViewModel(
                     _actionBanner.value = "Account created and synced with Firestore!"
                 }
                 verifyAdminAccess()
+                val currentPrefs = prefsState.value
+                repository.syncFcmSubscriptions(
+                    notificationsEnabled = currentPrefs.notificationsEnabled,
+                    examAlertsEnabled = currentPrefs.examAlertsEnabled
+                )
             }
         }
         viewModelScope.launch {
@@ -438,11 +545,31 @@ class AcademyViewModel(
     }
 
     fun setNotificationsEnabled(enabled: Boolean) {
-        viewModelScope.launch { prefs.setNotificationsEnabled(enabled) }
+        viewModelScope.launch {
+            prefs.setNotificationsEnabled(enabled)
+            if (repository != null && currentUserId != null) {
+                repository.syncFcmSubscriptions(
+                    notificationsEnabled = enabled,
+                    examAlertsEnabled = prefsState.value.examAlertsEnabled
+                )
+            }
+        }
     }
 
     fun replayLaunchIntro() {
         viewModelScope.launch { prefs.setLaunchIntroSeen(false) }
+    }
+
+    fun markNotificationsSeen(latestTimestampMs: Long) {
+        viewModelScope.launch {
+            prefs.markNotificationsSeen(latestTimestampMs)
+        }
+    }
+
+    fun markBroadcastDelivered(notificationId: String) {
+        viewModelScope.launch {
+            prefs.markBroadcastDelivered(notificationId)
+        }
     }
 
     fun selectRoom(roomId: String) {
@@ -451,6 +578,10 @@ class AcademyViewModel(
 
     fun selectLeaderboardExam(examType: String) {
         _leaderboardExam.value = examType
+    }
+
+    fun selectToppersExamFilter(examType: String) {
+        _toppersExamFilter.value = examType
     }
 
     fun updateProfile(
@@ -544,9 +675,18 @@ class AcademyViewModel(
 
     // --- ONLINE EXAMINATION ENGINE ---
     fun startTest(bundle: ExamTestBundle) {
+        val currentProfile = (userProfile.value as? UiState.Success)?.data
+        val isPaidOrAdmin = isAuthorizedAdminSession ||
+            (currentProfile != null && currentProfile.subscriptionTier != "free")
+        if (bundle.meta.premium && !isPaidOrAdmin) {
+            _actionBanner.value = "Upgrade to Cadet Pro to unlock premium mock tests."
+            return
+        }
         timerJob?.cancel()
         val totalSec = (bundle.meta.durationMinutes.coerceAtLeast(1L)) * 60L
+        val deadlineMs = System.currentTimeMillis() + totalSec * 1000L
         _activeExam.value = ActiveExamSession(
+            sessionId = UUID.randomUUID().toString(),
             bundle = bundle,
             currentQuestionIndex = 0,
             selectedAnswers = emptyMap(),
@@ -575,14 +715,19 @@ class AcademyViewModel(
         }
         timerJob = viewModelScope.launch {
             while (true) {
-                delay(1000L)
+                delay(250L)
                 val current = _activeExam.value ?: break
                 if (current.isSubmitting) break
-                if (current.remainingSeconds <= 1L) {
+                val remainingMs = deadlineMs - System.currentTimeMillis()
+                val nextRemainingSec = if (remainingMs <= 0L) 0L else (remainingMs + 999L) / 1000L
+                if (nextRemainingSec <= 0L) {
+                    if (current.remainingSeconds != 0L) {
+                        _activeExam.value = current.copy(remainingSeconds = 0L)
+                    }
                     submitActiveTest(autoSubmitted = true)
                     break
-                } else {
-                    _activeExam.value = current.copy(remainingSeconds = current.remainingSeconds - 1L)
+                } else if (nextRemainingSec != current.remainingSeconds) {
+                    _activeExam.value = current.copy(remainingSeconds = nextRemainingSec)
                 }
             }
         }
@@ -819,26 +964,49 @@ class AcademyViewModel(
     }
 
     // --- PHYSICAL FITNESS ---
-    fun addFitnessLog(activityType: String, distanceMeters: Long, durationSeconds: Long, notes: String) {
+    fun addFitnessLog(
+        activityType: String,
+        distanceMeters: Long,
+        durationSeconds: Long,
+        notes: String,
+        distanceCentimeters: Long = distanceMeters * 100L
+    ) {
+        val resolvedCm = distanceCentimeters.coerceIn(0L, 10_000_000L)
+        val resolvedMeters = if (distanceMeters > 0L) distanceMeters.coerceIn(0L, 100_000L)
+        else ((resolvedCm + 50L) / 100L).coerceIn(0L, 100_000L)
+
         if (repository == null || currentUserId == null) {
-            val pace = if (distanceMeters > 0 && durationSeconds > 0) ((durationSeconds * 1000.0) / distanceMeters).toLong() else 0L
+            val pace = if (resolvedCm > 0L && durationSeconds > 0L) {
+                ((durationSeconds * 100_000.0) / resolvedCm).toLong().coerceIn(0L, 3600L)
+            } else 0L
             val newLog = FitnessLog(
                 id = "local_fit_${System.currentTimeMillis()}",
                 userId = if (isLocalAccountMode) "local_cadet" else "guest_local",
                 activityType = activityType,
-                distanceMeters = distanceMeters,
+                distanceMeters = resolvedMeters,
+                distanceCentimeters = resolvedCm,
                 durationSeconds = durationSeconds,
                 paceSecPerKm = pace,
                 notes = notes
             )
             val existing = (_guestFitnessLogs.value as? UiState.Success)?.data.orEmpty()
             _guestFitnessLogs.value = UiState.Success(listOf(newLog) + existing)
-            _actionBanner.value = if (isLocalAccountMode) "Fitness session logged in session." else "Logged in Guest preview. Sign in with Google to save permanently."
+            _actionBanner.value = "Logged in Guest preview. Sign in to save permanently to Firestore."
             return
         }
         viewModelScope.launch {
-            val res = repository.addFitnessLog(activityType, distanceMeters, durationSeconds, notes)
-            _actionBanner.value = if (res.isSuccess) "Fitness session logged." else res.exceptionOrNull()?.localizedMessage
+            val res = repository.addFitnessLog(
+                activityType = activityType,
+                distanceMeters = resolvedMeters,
+                durationSeconds = durationSeconds,
+                notes = notes,
+                distanceCentimeters = resolvedCm
+            )
+            _actionBanner.value = if (res.isSuccess) {
+                "Physical fitness session saved to Firestore!"
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "Failed to save fitness session."
+            }
         }
     }
 
@@ -854,17 +1022,21 @@ class AcademyViewModel(
     fun requestAiFitnessGuidance(gender: String) {
         if (isGuestMode) {
             _aiFitnessState.value = AiStreamState.Error(
-                "Create an account or sign in with Google to generate personalized AI Physical Training Schedules."
+                "Create an account or sign in to generate personalized AI Physical Training Schedules."
             )
             return
         }
         val profile = (userProfile.value as? UiState.Success)?.data
         val logs = (fitnessLogs.value as? UiState.Success)?.data.orEmpty()
         val summary = if (logs.isEmpty()) {
-            "No runs logged yet. Starting fresh."
+            "No runs or jumps logged yet. Starting fresh."
         } else {
             logs.take(5).joinToString("\n") {
-                "- ${it.activityType}: ${it.distanceMeters}m in ${it.durationSeconds}s (pace ${it.paceSecPerKm}s/km)"
+                if (it.activityType == "long_jump" || it.activityType == "high_jump") {
+                    "- ${it.activityType}: ${String.format("%.2f", it.effectiveDistanceMetersDecimal)}m"
+                } else {
+                    "- ${it.activityType}: ${it.distanceMeters}m in ${it.durationSeconds}s (pace ${it.paceSecPerKm}s/km)"
+                }
             }
         }
         val lang = prefsState.value.language
@@ -916,6 +1088,175 @@ class AcademyViewModel(
         }
     }
 
+    // --- SAVED QUESTIONS BOOKMARKING ---
+    private fun makeBookmarkId(testId: String, questionId: String): String {
+        val cleanTest = testId.ifBlank { "demo_test" }.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(60)
+        val cleanQ = questionId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(60)
+        return "${cleanTest}__${cleanQ}"
+    }
+
+    fun toggleQuestionBookmark(testId: String, testTitle: String, question: ExamQuestion) {
+        val resolvedTestId = testId.ifBlank { question.testId.ifBlank { "demo_test" } }
+        val bookmarkId = makeBookmarkId(resolvedTestId, question.id)
+        val currentSaved = (savedQuestions.value as? UiState.Success)?.data.orEmpty()
+        val alreadySaved = currentSaved.any { it.id == bookmarkId || (it.testId == resolvedTestId && it.questionId == question.id) }
+
+        if (repository == null || currentUserId == null) {
+            val list = currentSaved.toMutableList()
+            if (alreadySaved) {
+                list.removeAll { it.id == bookmarkId || (it.testId == resolvedTestId && it.questionId == question.id) }
+                _actionBanner.value = "Removed question from Saved Resources."
+            } else {
+                list.add(
+                    0,
+                    SavedQuestion(
+                        id = bookmarkId,
+                        userId = if (isLocalAccountMode) "local_cadet" else "guest_local",
+                        questionId = question.id,
+                        testId = resolvedTestId,
+                        testTitle = testTitle.ifBlank { "Mock Test" },
+                        subject = question.subject,
+                        topic = question.topic,
+                        questionEn = question.questionEn,
+                        questionGu = question.questionGu,
+                        optionsEn = question.optionsEn,
+                        optionsGu = question.optionsGu,
+                        correctIndices = question.correctIndices,
+                        explanationEn = question.explanationEn,
+                        explanationGu = question.explanationGu
+                    )
+                )
+                _actionBanner.value = "Saved locally for revision. Sign in to sync across devices."
+            }
+            _guestSavedQuestions.value = UiState.Success(list)
+            return
+        }
+
+        viewModelScope.launch {
+            val res = if (alreadySaved) {
+                repository.removeQuestionBookmark(bookmarkId)
+            } else {
+                repository.saveQuestionBookmark(resolvedTestId, testTitle, question)
+            }
+            _actionBanner.value = when {
+                res.isFailure -> res.exceptionOrNull()?.localizedMessage ?: "Failed to update bookmark."
+                alreadySaved -> "Removed from Saved Resources."
+                else -> "Question saved to Saved Resources!"
+            }
+        }
+    }
+
+    fun removeSavedQuestion(bookmarkId: String) {
+        if (repository == null || currentUserId == null) {
+            val list = (_guestSavedQuestions.value as? UiState.Success)?.data.orEmpty()
+            _guestSavedQuestions.value = UiState.Success(list.filterNot { it.id == bookmarkId })
+            _actionBanner.value = "Bookmark removed."
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.removeQuestionBookmark(bookmarkId)
+            if (res.isFailure) {
+                _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to remove bookmark."
+            } else {
+                _actionBanner.value = "Removed from Saved Resources."
+            }
+        }
+    }
+
+    fun updateSavedQuestionNote(bookmarkId: String, note: String) {
+        if (repository == null || currentUserId == null) {
+            val list = (_guestSavedQuestions.value as? UiState.Success)?.data.orEmpty()
+            _guestSavedQuestions.value = UiState.Success(
+                list.map { if (it.id == bookmarkId) it.copy(revisionNote = note.trim().take(500)) else it }
+            )
+            _actionBanner.value = "Revision note updated."
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.updateQuestionRevisionNote(bookmarkId, note)
+            _actionBanner.value = if (res.isSuccess) {
+                "Revision note saved to Firestore."
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "Failed to save note."
+            }
+        }
+    }
+
+    // --- COMMUNITY FORUM ---
+    fun selectForumThread(threadId: String?) {
+        _selectedForumThreadId.value = threadId
+    }
+
+    fun createForumThread(
+        threadType: String,
+        examType: String,
+        subject: String,
+        title: String,
+        body: String
+    ) {
+        if (repository == null || currentUserId == null) {
+            _actionBanner.value = "Sign in with Google to post questions or study tips in the Community Forum."
+            return
+        }
+        val profile = (userProfile.value as? UiState.Success)?.data
+        val username = profile?.username ?: "cadet"
+        viewModelScope.launch {
+            val res = repository.createForumThread(
+                authorUsername = username,
+                threadType = threadType,
+                examType = examType,
+                subject = subject,
+                title = title,
+                body = body
+            )
+            _actionBanner.value = if (res.isSuccess) {
+                "Thread published to Community Forum!"
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "Failed to publish thread."
+            }
+        }
+    }
+
+    fun deleteForumThread(threadId: String) {
+        if (repository == null || currentUserId == null) return
+        viewModelScope.launch {
+            val res = repository.deleteForumThread(threadId)
+            if (res.isSuccess) {
+                if (_selectedForumThreadId.value == threadId) {
+                    _selectedForumThreadId.value = null
+                }
+                _actionBanner.value = "Thread deleted."
+            } else {
+                _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to delete thread."
+            }
+        }
+    }
+
+    fun postForumReply(threadId: String, body: String) {
+        if (repository == null || currentUserId == null) {
+            _actionBanner.value = "Sign in with Google to reply to forum threads."
+            return
+        }
+        val profile = (userProfile.value as? UiState.Success)?.data
+        val username = profile?.username ?: "cadet"
+        viewModelScope.launch {
+            val res = repository.postForumReply(threadId, username, body)
+            if (res.isFailure) {
+                _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to post reply."
+            }
+        }
+    }
+
+    fun deleteForumReply(threadId: String, replyId: String) {
+        if (repository == null || currentUserId == null) return
+        viewModelScope.launch {
+            val res = repository.deleteForumReply(threadId, replyId)
+            if (res.isFailure) {
+                _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to delete reply."
+            }
+        }
+    }
+
     // --- COMMUNITY CHAT ---
     fun sendCommunityMessage(text: String) {
         if (repository == null || currentUserId == null) {
@@ -961,6 +1302,7 @@ class AcademyViewModel(
         viewModelScope.launch {
             repository.adminFetchReports().onSuccess { _adminReports.value = it }
             repository.adminFetchAuditLogs().onSuccess { _adminAuditLogs.value = it }
+            repository.adminFetchNotifications().onSuccess { _adminNotifications.value = it }
         }
     }
 
@@ -1047,6 +1389,55 @@ class AcademyViewModel(
         viewModelScope.launch {
             val res = repository.adminResolveReport(report, removeMessage)
             _actionBanner.value = if (res.isSuccess) "Moderation action recorded in audit log." else res.exceptionOrNull()?.localizedMessage
+            loadAdminDashboardData()
+        }
+    }
+
+    fun adminSendCustomNotification(
+        title: String,
+        body: String,
+        category: String,
+        targetRoute: String,
+        targetAudience: String = "all",
+        priority: String = "normal"
+    ) {
+        if (!isAuthorizedAdminSession || repository == null) {
+            _actionBanner.value = "Admin authorization required to broadcast notifications."
+            return
+        }
+        val sender = (userProfile.value as? UiState.Success)?.data?.username
+            ?.takeIf { it.isNotBlank() }
+            ?: currentUserDisplayName.ifBlank { "Academy Admin" }
+        viewModelScope.launch {
+            _isSendingNotification.value = true
+            val res = repository.adminSendCustomNotification(
+                title = title,
+                body = body,
+                category = category,
+                targetRoute = targetRoute,
+                targetAudience = targetAudience,
+                priority = priority,
+                senderUsername = sender
+            )
+            _isSendingNotification.value = false
+            _actionBanner.value = if (res.isSuccess) {
+                "Notification sent to all app users!"
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "Failed to send notification."
+            }
+            loadAdminDashboardData()
+        }
+    }
+
+    fun adminDeleteNotification(notificationId: String) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            val res = repository.adminDeleteNotification(notificationId)
+            _actionBanner.value = if (res.isSuccess) {
+                "Notification removed."
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "Failed to delete notification."
+            }
             loadAdminDashboardData()
         }
     }

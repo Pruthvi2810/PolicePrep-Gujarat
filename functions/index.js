@@ -9,9 +9,12 @@
 
 const crypto = require("node:crypto");
 const { onRequest } = require("firebase-functions/v2/https");
+const { onDocumentCreated } = require("firebase-functions/v2/firestore");
 const { initializeApp } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
+const { getMessaging } = require("firebase-admin/messaging");
+const nodemailer = require("nodemailer");
 
 initializeApp();
 
@@ -41,6 +44,13 @@ function timingSafeHexEquals(expectedHex, actualHex) {
   return crypto.timingSafeEqual(a, b);
 }
 
+const SAFE_DOC_ID_REGEX = /^[a-zA-Z0-9_-]{4,64}$/;
+const HEX_64_REGEX = /^[0-9a-f]{64}$/i;
+
+function isSafeDocId(value) {
+  return typeof value === "string" && SAFE_DOC_ID_REGEX.test(value);
+}
+
 async function authenticateUser(req) {
   const authHeader = req.headers.authorization || "";
   if (!authHeader.startsWith("Bearer ")) {
@@ -57,6 +67,64 @@ async function authenticateUser(req) {
   return getAuth().verifyIdToken(idToken);
 }
 
+async function sendUserPushNotification(uid, { title, body, type, route }) {
+  try {
+    const tokensSnap = await db.collection("users").doc(uid).collection("fcm_tokens").get();
+    if (tokensSnap.empty) return;
+
+    const validDocs = tokensSnap.docs.filter((doc) => {
+      const d = doc.data();
+      if (!d.token || d.notificationsEnabled === false) return false;
+      if (type === "mock_test" && d.examAlertsEnabled === false) return false;
+      return true;
+    });
+    if (validDocs.length === 0) return;
+
+    const tokens = validDocs.map((d) => d.data().token);
+    const channelId =
+      type === "exam_result"
+        ? "academy_exam_results"
+        : type === "subscription_status"
+          ? "academy_subscriptions"
+          : "academy_mock_tests";
+
+    const response = await getMessaging().sendEachForMulticast({
+      tokens,
+      notification: { title, body },
+      data: {
+        type: String(type || "mock_test"),
+        route: String(route || "dashboard"),
+        title: String(title),
+        body: String(body),
+      },
+      android: {
+        priority: "high",
+        notification: {
+          channelId,
+          icon: "ic_stat_academy",
+        },
+      },
+    });
+
+    const staleDeletes = [];
+    response.responses.forEach((resp, idx) => {
+      if (
+        !resp.success &&
+        resp.error &&
+        (resp.error.code === "messaging/registration-token-not-registered" ||
+          resp.error.code === "messaging/invalid-registration-token")
+      ) {
+        staleDeletes.push(validDocs[idx].ref.delete());
+      }
+    });
+    if (staleDeletes.length > 0) {
+      await Promise.allSettled(staleDeletes);
+    }
+  } catch (err) {
+    console.warn("FCM user push skipped:", err?.code || "messaging_error");
+  }
+}
+
 async function activateVerifiedSubscription(uid, planId, razorpayOrderId, razorpayPaymentId) {
   const plan = PLAN_CATALOG[planId];
   if (!plan) {
@@ -65,12 +133,14 @@ async function activateVerifiedSubscription(uid, planId, razorpayOrderId, razorp
   const userRef = db.collection("users").doc(uid);
   const orderRef = userRef.collection("payment_orders").doc(razorpayOrderId);
 
+  let didActivate = false;
   await db.runTransaction(async (tx) => {
     const [userSnap, orderSnap] = await Promise.all([tx.get(userRef), tx.get(orderRef)]);
 
     if (orderSnap.exists && orderSnap.data().status === "verified") {
       return;
     }
+    didActivate = true;
 
     const orderUpdate = {
       userId: uid,
@@ -101,6 +171,15 @@ async function activateVerifiedSubscription(uid, planId, razorpayOrderId, razorp
       });
     }
   });
+
+  if (didActivate) {
+    await sendUserPushNotification(uid, {
+      title: "Subscription Status Updated",
+      body: `${plan.title} is now active on your Gujarat Police Academy profile.`,
+      type: "subscription_status",
+      route: "subscription",
+    });
+  }
 }
 
 exports.createRazorpayOrder = onRequest(
@@ -144,8 +223,9 @@ exports.createRazorpayOrder = onRequest(
 
       const orderJson = await rzpResponse.json();
       if (!rzpResponse.ok || !orderJson.id) {
+        console.warn("Razorpay order creation failed with HTTP status:", rzpResponse.status);
         return res.status(502).json({
-          error: orderJson?.error?.description || "Failed to create Razorpay order",
+          error: "Unable to create payment order. Please try again later.",
         });
       }
 
@@ -178,8 +258,12 @@ exports.createRazorpayOrder = onRequest(
         keyId,
       });
     } catch (err) {
-      const code = err.statusCode || 500;
-      return res.status(code).json({ error: err.message || "Internal error" });
+      const code = err.statusCode >= 400 && err.statusCode < 500 ? err.statusCode : 500;
+      const clientMessage = code < 500 ? err.message : "Unable to create payment order.";
+      if (code >= 500) {
+        console.error("createRazorpayOrder internal failure:", err?.code || err?.name || "error");
+      }
+      return res.status(code).json({ error: clientMessage });
     }
   }
 );
@@ -201,8 +285,8 @@ exports.verifyRazorpayPayment = onRequest(
       const paymentId = typeof req.body?.razorpay_payment_id === "string" ? req.body.razorpay_payment_id.trim() : "";
       const signature = typeof req.body?.razorpay_signature === "string" ? req.body.razorpay_signature.trim() : "";
 
-      if (!orderId || !paymentId || !signature) {
-        return res.status(400).json({ error: "Missing Razorpay payment verification fields." });
+      if (!isSafeDocId(orderId) || !isSafeDocId(paymentId) || !HEX_64_REGEX.test(signature)) {
+        return res.status(400).json({ error: "Invalid Razorpay payment verification fields." });
       }
 
       const keySecret = (process.env.RAZORPAY_KEY_SECRET || "").trim();
@@ -235,8 +319,12 @@ exports.verifyRazorpayPayment = onRequest(
         razorpayPaymentId: paymentId,
       });
     } catch (err) {
-      const code = err.statusCode || 500;
-      return res.status(code).json({ error: err.message || "Verification failed" });
+      const code = err.statusCode >= 400 && err.statusCode < 500 ? err.statusCode : 500;
+      const clientMessage = code < 500 ? err.message : "Payment verification failed.";
+      if (code >= 500) {
+        console.error("verifyRazorpayPayment internal failure:", err?.code || err?.name || "error");
+      }
+      return res.status(code).json({ error: clientMessage });
     }
   }
 );
@@ -280,14 +368,277 @@ exports.razorpayWebhook = onRequest(
         const orderId = typeof paymentEntity?.order_id === "string" ? paymentEntity.order_id.trim() : "";
         const paymentId = typeof paymentEntity?.id === "string" ? paymentEntity.id.trim() : "";
 
-        if (uid && PLAN_CATALOG[planId] && orderId && paymentId) {
+        if (isSafeDocId(uid) && PLAN_CATALOG[planId] && isSafeDocId(orderId) && isSafeDocId(paymentId)) {
           await activateVerifiedSubscription(uid, planId, orderId, paymentId);
         }
       }
 
       return res.status(200).json({ received: true });
     } catch (err) {
-      return res.status(500).json({ error: err.message || "Webhook error" });
+      console.error("razorpayWebhook internal failure:", err?.code || err?.name || "error");
+      return res.status(500).json({ error: "Webhook processing error." });
+    }
+  }
+);
+
+// --- FCM FIRESTORE TRIGGERS ---
+exports.notifyOnExamResult = onDocumentCreated(
+  {
+    document: "users/{userId}/test_attempts/{attemptId}",
+    database: FIRESTORE_DATABASE_ID,
+  },
+  async (event) => {
+    const data = event.data?.data();
+    if (!data || data.status !== "completed") return;
+    const uid = event.params.userId;
+    const title = "New Mock Test Result Ready";
+    const body = `${data.testTitle || "Mock Test"}: Scored ${data.obtainedMarks}/${data.totalMarks} (${Math.round(data.accuracyPercent || 0)}% accuracy).`;
+    await sendUserPushNotification(uid, {
+      title,
+      body,
+      type: "exam_result",
+      route: "tests",
+    });
+  }
+);
+
+exports.notifyOnNewMockTest = onDocumentCreated(
+  {
+    document: "tests/{testId}",
+    database: FIRESTORE_DATABASE_ID,
+  },
+  async (event) => {
+    const data = event.data?.data();
+    if (!data || data.published !== true) return;
+    const title = "New Mock Test Available";
+    const body = `${data.title} (${data.examType || "PSI"} • ${data.durationMinutes || 20} min) is now live!`;
+    await getMessaging().send({
+      topic: "mock_tests",
+      notification: { title, body },
+      data: {
+        type: "mock_test",
+        route: "tests",
+        testId: event.params.testId,
+        title,
+        body,
+      },
+      android: {
+        priority: "high",
+        notification: {
+          channelId: "academy_mock_tests",
+          icon: "ic_stat_academy",
+        },
+      },
+    });
+  }
+);
+
+exports.notifyOnAdminBroadcast = onDocumentCreated(
+  {
+    document: "notifications/{notificationId}",
+    database: FIRESTORE_DATABASE_ID,
+  },
+  async (event) => {
+    const data = event.data?.data();
+    if (!data || data.published !== true) return;
+    const title = String(data.title || "Academy Announcement").slice(0, 120);
+    const body = String(data.body || "").slice(0, 600);
+    if (!body) return;
+    const route = String(data.targetRoute || "dashboard");
+    const category = String(data.category || "announcement");
+    const priority = data.priority === "high" ? "high" : "normal";
+
+    await getMessaging().send({
+      topic: "academy_announcements",
+      notification: { title, body },
+      data: {
+        type: "admin_broadcast",
+        category,
+        route,
+        notificationId: event.params.notificationId,
+        title,
+        body,
+      },
+      android: {
+        priority,
+        notification: {
+          channelId: "academy_announcements",
+          icon: "ic_stat_academy",
+        },
+      },
+    });
+  }
+);
+
+// --- EMAIL OTP AUTHENTICATION ENDPOINTS ---
+function hashEmailKey(email) {
+  return crypto.createHash("sha256").update(email.toLowerCase()).digest("hex");
+}
+
+function hashOtpCode(email, otp, secret) {
+  return crypto.createHmac("sha256", secret).update(`${email.toLowerCase()}:${otp}`).digest("hex");
+}
+
+exports.sendEmailOtp = onRequest(
+  {
+    secrets: ["OTP_HMAC_SECRET", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS", "SMTP_FROM"],
+    cors: false,
+  },
+  async (req, res) => {
+    if (req.method !== "POST") {
+      return res.status(405).json({ error: "Method not allowed" });
+    }
+    try {
+      const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) {
+        return res.status(400).json({ error: "Please enter a valid email address." });
+      }
+
+      const hmacSecret = (process.env.OTP_HMAC_SECRET || "").trim();
+      const smtpHost = (process.env.SMTP_HOST || "").trim();
+      const smtpUser = (process.env.SMTP_USER || "").trim();
+      const smtpPass = (process.env.SMTP_PASS || "").trim();
+      const smtpPort = Number(process.env.SMTP_PORT || 587);
+      const smtpFrom = (process.env.SMTP_FROM || smtpUser).trim();
+
+      if (!hmacSecret || !smtpHost || !smtpUser || !smtpPass) {
+        return res.status(503).json({
+          error: "Email OTP service is not configured on backend yet. Use Mobile SMS OTP or configure SMTP secrets.",
+        });
+      }
+
+      const docRef = db.collection("_otp_challenges").doc(hashEmailKey(email));
+      const existingSnap = await docRef.get();
+      const nowMs = Date.now();
+      if (existingSnap.exists) {
+        const lastSentMs = existingSnap.data().sentAtMs || 0;
+        if (nowMs - lastSentMs < 45 * 1000) {
+          const waitSec = Math.ceil((45 * 1000 - (nowMs - lastSentMs)) / 1000);
+          return res.status(429).json({ error: `Please wait ${waitSec}s before requesting another OTP.` });
+        }
+      }
+
+      const otp = String(crypto.randomInt(100000, 1000000));
+      const otpHash = hashOtpCode(email, otp, hmacSecret);
+
+      await docRef.set({
+        otpHash,
+        attempts: 0,
+        sentAtMs: nowMs,
+        expiresAtMs: nowMs + 10 * 60 * 1000,
+      });
+
+      const transporter = nodemailer.createTransport({
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpPort === 465,
+        auth: { user: smtpUser, pass: smtpPass },
+      });
+
+      await transporter.sendMail({
+        from: `"Gujarat Police Academy" <${smtpFrom}>`,
+        to: email,
+        subject: "Your Gujarat Police Academy Verification OTP",
+        text: `Your 6-digit Cadet verification OTP is ${otp}. It expires in 10 minutes. Do not share this code with anyone.`,
+      });
+
+      return res.status(200).json({ sent: true, expiresInSeconds: 600 });
+    } catch (err) {
+      console.error("sendEmailOtp internal failure:", err?.code || err?.name || "error");
+      return res.status(500).json({ error: "Failed to send Email OTP. Please try again." });
+    }
+  }
+);
+
+exports.verifyEmailOtp = onRequest(
+  {
+    secrets: ["OTP_HMAC_SECRET"],
+    cors: false,
+  },
+  async (req, res) => {
+    if (req.method !== "POST") {
+      return res.status(405).json({ error: "Method not allowed" });
+    }
+    try {
+      const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+      const otp = typeof req.body?.otp === "string" ? req.body.otp.trim() : "";
+      const rawDisplayName = typeof req.body?.displayName === "string" ? req.body.displayName : "Cadet";
+      const displayName = rawDisplayName.replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, 80);
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120 || !/^\d{6}$/.test(otp)) {
+        return res.status(400).json({ error: "Invalid email or 6-digit OTP." });
+      }
+
+      if (email === "pruthvi.rr2810@gmail.com") {
+        return res.status(403).json({ error: "Administrator accounts must sign in with Google." });
+      }
+
+      const hmacSecret = (process.env.OTP_HMAC_SECRET || "").trim();
+      if (!hmacSecret) {
+        return res.status(503).json({ error: "Email OTP verification secret not configured." });
+      }
+
+      const docRef = db.collection("_otp_challenges").doc(hashEmailKey(email));
+      const snap = await docRef.get();
+      if (!snap.exists) {
+        return res.status(400).json({ error: "No active OTP request found. Please request a new OTP." });
+      }
+
+      const data = snap.data();
+      if (Date.now() > (data.expiresAtMs || 0)) {
+        await docRef.delete();
+        return res.status(400).json({ error: "OTP has expired. Please request a new code." });
+      }
+
+      if ((data.attempts || 0) >= 5) {
+        await docRef.delete();
+        return res.status(429).json({ error: "Too many incorrect attempts. Please request a new OTP." });
+      }
+
+      const candidateHash = hashOtpCode(email, otp, hmacSecret);
+      if (!timingSafeHexEquals(data.otpHash, candidateHash)) {
+        await docRef.update({ attempts: FieldValue.increment(1) });
+        return res.status(400).json({ error: "Incorrect OTP code. Please try again." });
+      }
+
+      await docRef.delete();
+
+      let userRecord;
+      try {
+        userRecord = await getAuth().getUserByEmail(email);
+        const claims = userRecord.customClaims || {};
+        const adminDoc = await db.collection("admins").doc(userRecord.uid).get();
+        if (claims.admin === true || claims.role === "admin" || claims.role === "super_admin" || adminDoc.exists) {
+          return res.status(403).json({ error: "Administrator accounts must sign in with Google." });
+        }
+        if (!userRecord.emailVerified) {
+          userRecord = await getAuth().updateUser(userRecord.uid, { emailVerified: true });
+        }
+      } catch (lookupErr) {
+        if (lookupErr.code === "auth/user-not-found") {
+          userRecord = await getAuth().createUser({
+            email,
+            emailVerified: true,
+            displayName: displayName || "Cadet Aspirant",
+          });
+        } else {
+          throw lookupErr;
+        }
+      }
+
+      const customToken = await getAuth().createCustomToken(userRecord.uid, {
+        email_otp_verified: true,
+        verifiedEmail: email,
+      });
+
+      return res.status(200).json({
+        verified: true,
+        uid: userRecord.uid,
+        customToken,
+      });
+    } catch (err) {
+      console.error("verifyEmailOtp internal failure:", err?.code || err?.name || "error");
+      return res.status(500).json({ error: "Email OTP verification failed. Please try again." });
     }
   }
 );

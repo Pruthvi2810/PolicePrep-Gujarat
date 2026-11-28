@@ -33,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Lock
@@ -65,13 +66,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.AppLanguage
 import com.example.core.localized
 import com.example.data.SeedCatalog
+import com.example.model.ExamQuestion
 import com.example.model.ExamTestBundle
 import com.example.model.ExamTestRecord
 import com.example.model.TestCategory
+import com.example.ui.components.MockTestTimer
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.MonoFontFamily
@@ -85,8 +89,10 @@ fun TestCategoriesScreen(
     language: AppLanguage,
     isPremiumUser: Boolean,
     remoteTests: List<ExamTestRecord>,
+    savedQuestionsCount: Int = 0,
     onStartTest: (ExamTestBundle) -> Unit,
-    onUpgradeClick: () -> Unit
+    onUpgradeClick: () -> Unit,
+    onOpenSavedResources: () -> Unit = {}
 ) {
     var selectedCategory by remember { mutableStateOf<String?>("ALL") }
     var instructionBundle by remember { mutableStateOf<ExamTestBundle?>(null) }
@@ -115,19 +121,41 @@ fun TestCategoriesScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Text(
-                text = localized(language, "Online Examination Center", "ઓનલાઇન પરીક્ષા કેન્દ્ર"),
-                style = MaterialTheme.typography.headlineSmall
-            )
-            Text(
-                text = localized(
-                    language,
-                    "Demo, Topic-wise, Subject-wise, Full Mock & Previous Year Papers",
-                    "ડેમો, ટોપિક, વિષય મુજબ, ફુલ મોક અને અગાઉના વર્ષના પેપર"
-                ),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = localized(language, "Online Examination Center", "ઓનલાઇન પરીક્ષા કેન્દ્ર"),
+                        style = MaterialTheme.typography.headlineSmall
+                    )
+                    Text(
+                        text = localized(
+                            language,
+                            "Demo, Topic-wise, Subject-wise, Full Mock & Previous Year Papers",
+                            "ડેમો, ટોપિક, વિષય મુજબ, ફુલ મોક અને અગાઉના વર્ષના પેપર"
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                OutlinedButton(
+                    onClick = onOpenSavedResources,
+                    modifier = Modifier.testTag("open_saved_from_tests_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bookmark,
+                        contentDescription = null,
+                        tint = SaffronPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Saved ($savedQuestionsCount)")
+                }
+            }
             Spacer(modifier = Modifier.height(10.dp))
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
@@ -282,10 +310,13 @@ fun TestCategoriesScreen(
 fun LiveExamScreen(
     session: ActiveExamSession,
     initialLanguage: AppLanguage,
+    savedQuestionIds: Set<String> = emptySet(),
     onSelectOption: (String, Int, Boolean) -> Unit,
     onToggleReview: (String) -> Unit,
+    onToggleBookmarkQuestion: (ExamQuestion) -> Unit = {},
     onNavigateQuestion: (Int) -> Unit,
     onSubmitTest: () -> Unit,
+    onAutoSubmit: () -> Unit = onSubmitTest,
     onExitTest: () -> Unit
 ) {
     var examLang by remember { mutableStateOf(initialLanguage) }
@@ -293,93 +324,99 @@ fun LiveExamScreen(
     var showSubmitConfirm by remember { mutableStateOf(false) }
     var showExitConfirm by remember { mutableStateOf(false) }
 
-    BackHandler { showExitConfirm = true }
+    LaunchedEffect(session.isSubmitting) {
+        if (session.isSubmitting) {
+            showPalette = false
+            showSubmitConfirm = false
+            showExitConfirm = false
+        }
+    }
+
+    BackHandler(enabled = !session.isSubmitting) { showExitConfirm = true }
 
     val questions = session.bundle.questions
     val question = questions[session.currentQuestionIndex]
     val chosen = session.selectedAnswers[question.id].orEmpty()
     val marked = question.id in session.markedForReview
 
-    val mins = session.remainingSeconds / 60
-    val secs = session.remainingSeconds % 60
-    val timerText = String.format("%02d:%02d", mins, secs)
-
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .padding(16.dp)
     ) {
-        // Top Exam Bar
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp)
         ) {
-            IconButton(onClick = { showExitConfirm = true }) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Exit exam")
-            }
-
-            Surface(
-                color = if (session.remainingSeconds < 60) CrimsonError.copy(alpha = 0.15f) else NavyPrimary.copy(alpha = 0.12f),
-                shape = RoundedCornerShape(50)
+            // Top Exam Action Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        Icons.Default.Timer,
-                        contentDescription = "Remaining Time",
-                        tint = if (session.remainingSeconds < 60) CrimsonError else NavyPrimary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = timerText,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontFamily = MonoFontFamily,
-                        color = if (session.remainingSeconds < 60) CrimsonError else MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-
-            Row {
                 IconButton(
-                    onClick = {
-                        examLang = if (examLang == AppLanguage.GU) AppLanguage.EN else AppLanguage.GU
-                    }
+                    onClick = { showExitConfirm = true },
+                    enabled = !session.isSubmitting
                 ) {
-                    Icon(Icons.Default.Translate, contentDescription = "Toggle question language")
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Exit exam")
                 }
-                IconButton(onClick = { showPalette = true }) {
-                    Icon(Icons.Default.GridView, contentDescription = "Question palette")
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = session.bundle.meta.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${session.selectedAnswers.size}/${questions.size} answered • ${session.markedForReview.size} review",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row {
+                    IconButton(
+                        enabled = !session.isSubmitting,
+                        onClick = {
+                            examLang = if (examLang == AppLanguage.GU) AppLanguage.EN else AppLanguage.GU
+                        }
+                    ) {
+                        Icon(Icons.Default.Translate, contentDescription = "Toggle question language")
+                    }
+                    IconButton(
+                        enabled = !session.isSubmitting,
+                        onClick = { showPalette = true }
+                    ) {
+                        Icon(Icons.Default.GridView, contentDescription = "Question palette")
+                    }
                 }
             }
-        }
 
-        Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "${session.selectedAnswers.size}/${questions.size} answered • ${session.markedForReview.size} review",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+            // Dedicated On-Screen Countdown Timer with Auto-Submit Trigger
+            MockTestTimer(
+                sessionKey = session.sessionId,
+                remainingSeconds = session.remainingSeconds,
+                totalDurationSeconds = session.totalDurationSeconds,
+                isSubmitting = session.isSubmitting,
+                language = examLang,
+                onTimeExpired = onAutoSubmit
             )
-            Text(
-                text = if (session.remainingSeconds < 60) "Auto-submitting soon!" else "Auto-submits at 00:00",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (session.remainingSeconds < 60) CrimsonError else MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
 
-        Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
-        LinearProgressIndicator(
+            LinearProgressIndicator(
             progress = { (session.currentQuestionIndex + 1f) / questions.size.coerceAtLeast(1) },
             color = SaffronPrimary,
             modifier = Modifier
@@ -461,14 +498,31 @@ fun LiveExamScreen(
                 Text(
                     text = "Q ${session.currentQuestionIndex + 1} / ${questions.size} • ${question.subject}",
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f)
                 )
-                FilterChip(
-                    selected = marked,
-                    onClick = { onToggleReview(question.id) },
-                    leadingIcon = { Icon(Icons.Default.Bookmark, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    label = { Text(if (marked) "Marked" else "Review") }
-                )
+                val isBookmarked = question.id in savedQuestionIds
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    IconButton(
+                        onClick = { onToggleBookmarkQuestion(question) },
+                        modifier = Modifier.testTag("bookmark_question_button")
+                    ) {
+                        Icon(
+                            imageVector = if (isBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                            contentDescription = "Bookmark question for revision",
+                            tint = if (isBookmarked) SaffronPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    FilterChip(
+                        selected = marked,
+                        onClick = { onToggleReview(question.id) },
+                        leadingIcon = { Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text(if (marked) "Marked" else "Review") }
+                    )
+                }
             }
 
             Card(
@@ -550,10 +604,61 @@ fun LiveExamScreen(
             } else {
                 Button(
                     onClick = { showSubmitConfirm = true },
+                    enabled = !session.isSubmitting,
                     colors = ButtonDefaults.buttonColors(containerColor = EmeraldSuccess, contentColor = Color.White),
                     modifier = Modifier.weight(1f).height(48.dp).testTag("submit_exam_button")
                 ) {
                     Text("Submit Exam")
+                }
+            }
+        }
+        }
+
+        if (session.isSubmitting) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable(enabled = false) {}
+                    .testTag("mock_test_auto_submit_overlay")
+            ) {
+                Card(
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    modifier = Modifier
+                        .padding(horizontal = 32.dp)
+                        .fillMaxWidth()
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = if (session.remainingSeconds <= 0L) CrimsonError else SaffronPrimary
+                        )
+                        Text(
+                            text = if (session.remainingSeconds <= 0L) {
+                                localized(examLang, "Time Expired — Auto-Submitting", "સમય સમાપ્ત — ઓટો-સબમિટ થઈ રહ્યું છે")
+                            } else {
+                                localized(examLang, "Submitting Examination...", "પરીક્ષા સબમિટ થઈ રહી છે...")
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = localized(
+                                examLang,
+                                "Calculating your score card and saving attempt...",
+                                "તમારું સ્કોર કાર્ડ તૈયાર થઈ રહ્યું છે..."
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }
@@ -654,6 +759,8 @@ fun TestResultScreen(
     language: AppLanguage,
     candidateName: String = "Cadet",
     isGuestMode: Boolean = false,
+    savedQuestionIds: Set<String> = emptySet(),
+    onToggleBookmarkQuestion: (ExamQuestion) -> Unit = {},
     onSignInClick: () -> Unit = {},
     onDone: () -> Unit
 ) {
@@ -946,22 +1053,44 @@ fun TestResultScreen(
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Q${index + 1} • ${q.subject}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                         Text(
-                            text = when {
-                                isSkipped -> "Unattempted"
-                                isCorrect -> "Correct"
-                                else -> "Incorrect"
-                            },
+                            text = "Q${index + 1} • ${q.subject}",
                             style = MaterialTheme.typography.labelMedium,
-                            color = when {
-                                isSkipped -> MaterialTheme.colorScheme.onSurfaceVariant
-                                isCorrect -> EmeraldSuccess
-                                else -> CrimsonError
-                            }
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
                         )
+                        val isSaved = q.id in savedQuestionIds
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    isSkipped -> "Unattempted"
+                                    isCorrect -> "Correct"
+                                    else -> "Incorrect"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = when {
+                                    isSkipped -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    isCorrect -> EmeraldSuccess
+                                    else -> CrimsonError
+                                }
+                            )
+                            IconButton(
+                                onClick = { onToggleBookmarkQuestion(q) },
+                                modifier = Modifier.testTag("result_bookmark_${q.id}")
+                            ) {
+                                Icon(
+                                    imageVector = if (isSaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                                    contentDescription = "Save question to Saved Resources",
+                                    tint = if (isSaved) SaffronPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
                     Text(
                         text = if (language == AppLanguage.GU) q.questionGu else q.questionEn,

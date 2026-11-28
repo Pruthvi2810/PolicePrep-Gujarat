@@ -1,11 +1,16 @@
 package com.example
 
+import android.Manifest
 import android.app.Activity
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -13,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -24,7 +30,10 @@ import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DirectionsRun
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Quiz
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -75,22 +84,27 @@ import com.example.data.SeedCatalog
 import com.example.data.attemptAutoSignIn
 import com.example.data.signOut
 import com.example.model.AdminAuthState
+import com.example.notifications.AcademyNotificationHelper
 import com.example.ui.components.AnimatedLaunchExperience
 import com.example.ui.screens.AdminLoginScreen
 import com.example.ui.screens.AdminPanelScreen
 import com.example.ui.screens.AiSolverScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CommunityAndLeaderboardScreen
+import com.example.ui.screens.CommunityForumScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.FitnessTrackerScreen
 import com.example.ui.screens.LiveExamScreen
 import com.example.ui.screens.MoreHubScreen
+import com.example.ui.screens.NotificationsScreen
 import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.RecruitmentsScreen
+import com.example.ui.screens.SavedResourcesScreen
 import com.example.ui.screens.SubscriptionPlansScreen
 import com.example.ui.screens.SyllabusScreen
 import com.example.ui.screens.TestCategoriesScreen
 import com.example.ui.screens.TestResultScreen
+import com.example.ui.screens.ToppersLeaderboardScreen
 import com.example.ui.screens.UserProfileScreen
 import com.example.ui.theme.AcademyTheme
 import com.example.viewmodel.AcademyViewModel
@@ -101,26 +115,54 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.razorpay.PaymentData
 import com.razorpay.PaymentResultWithDataListener
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
+    private val pendingNotificationRoute = MutableStateFlow<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // STEP 1: Configure App Check with launch intent before any UI or Firebase operations
         configureAppCheck(this, intent)
+        AcademyNotificationHelper.ensureNotificationChannels(this)
+        extractNotificationRoute(intent)
 
         enableEdgeToEdge()
         setContent {
             val context = LocalContext.current
             val appPrefs = remember(context) { AppPreferences(context.applicationContext) }
             val prefsState by appPrefs.prefsFlow.collectAsStateWithLifecycle(initialValue = UserPrefsState())
+            val notificationRoute by pendingNotificationRoute.collectAsStateWithLifecycle()
 
             AcademyTheme(themeMode = prefsState.themeMode) {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    AppNavigation(appPrefs = appPrefs, prefsState = prefsState)
+                    AppNavigation(
+                        appPrefs = appPrefs,
+                        prefsState = prefsState,
+                        pendingNotificationRoute = notificationRoute,
+                        onConsumeNotificationRoute = { pendingNotificationRoute.value = null }
+                    )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractNotificationRoute(intent)
+    }
+
+    private fun extractNotificationRoute(intent: Intent?) {
+        val allowedRoutes = setOf(
+            "dashboard", "tests", "subscription", "profile",
+            "recruitments", "forum", "saved", "notifications", "toppers"
+        )
+        val route = intent?.getStringExtra(AcademyNotificationHelper.EXTRA_NOTIFICATION_ROUTE)?.trim()
+        if (!route.isNullOrBlank() && route in allowedRoutes) {
+            pendingNotificationRoute.value = route
         }
     }
 
@@ -146,13 +188,15 @@ private enum class TopDestination {
 }
 
 private enum class SecondaryRoute {
-    NONE, SYLLABUS, RECRUITMENTS, COMMUNITY, PROFILE, SUBSCRIPTION, ADMIN, RESULT
+    NONE, NOTIFICATIONS, TOPPERS_LEADERBOARD, SYLLABUS, RECRUITMENTS, COMMUNITY, FORUM, SAVED, PROFILE, SUBSCRIPTION, ADMIN, RESULT
 }
 
 @Composable
 fun AppNavigation(
     appPrefs: AppPreferences,
-    prefsState: UserPrefsState
+    prefsState: UserPrefsState,
+    pendingNotificationRoute: String? = null,
+    onConsumeNotificationRoute: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -176,6 +220,12 @@ fun AppNavigation(
         }
         Firebase.auth.addAuthStateListener(listener)
         onDispose { Firebase.auth.removeAuthStateListener(listener) }
+    }
+
+    LaunchedEffect(prefsState.localAccount.isActive, currentUser) {
+        if (prefsState.localAccount.isActive && currentUser == null) {
+            appPrefs.setLocalAccountActive(false)
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -230,7 +280,7 @@ fun AppNavigation(
             )
         }
 
-        currentUser == null && !isGuestMode && !prefsState.localAccount.isActive -> {
+        currentUser == null && !isGuestMode -> {
             AuthScreen(
                 language = prefsState.language,
                 initialAccountDraft = prefsState.localAccount,
@@ -243,16 +293,10 @@ fun AppNavigation(
                 onSavePendingRegistration = { draft ->
                     scope.launch { appPrefs.saveLocalAccount(draft) }
                 },
-                onCreateDeviceAccount = { account ->
-                    openAdminAfterSignIn = false
-                    isGuestMode = false
-                    scope.launch { appPrefs.saveLocalAccount(account) }
-                },
                 onContinueAsGuest = {
                     openAdminAfterSignIn = false
                     isGuestMode = true
                 },
-                onOpenAdminLogin = { showAdminLoginRoute = true },
                 onReplayIntro = {
                     showLaunchAnimation = true
                     scope.launch { appPrefs.setLaunchIntroSeen(false) }
@@ -260,9 +304,8 @@ fun AppNavigation(
             )
         }
 
-        currentUser == null && (isGuestMode || prefsState.localAccount.isActive) -> {
-            val isLocalDeviceSession = !isGuestMode && prefsState.localAccount.isActive
-            val sessionKey = if (isLocalDeviceSession) "local_${prefsState.localAccount.username}" else "guest_session"
+        currentUser == null && isGuestMode -> {
+            val sessionKey = "guest_session"
             key(sessionKey) {
                 val viewModel: AcademyViewModel = viewModel(
                     key = sessionKey,
@@ -274,11 +317,9 @@ fun AppNavigation(
                                 aiRepository = AiSolverRepository(),
                                 prefs = AppPreferences(app),
                                 currentUserId = null,
-                                currentUserEmail = if (isLocalDeviceSession) prefsState.localAccount.email else "",
-                                currentUserDisplayName = if (isLocalDeviceSession) {
-                                    prefsState.localAccount.fullName.ifBlank { prefsState.localAccount.username }
-                                } else "Guest Cadet",
-                                initialLocalAccount = if (isLocalDeviceSession) prefsState.localAccount else null
+                                currentUserEmail = "",
+                                currentUserDisplayName = "Guest Cadet",
+                                initialLocalAccount = null
                             )
                         }
                     }
@@ -286,24 +327,17 @@ fun AppNavigation(
                 AuthenticatedAcademyShell(
                     viewModel = viewModel,
                     initialSecondaryAdmin = false,
+                    pendingNotificationRoute = pendingNotificationRoute,
+                    onConsumeNotificationRoute = onConsumeNotificationRoute,
                     onConsumeInitialAdmin = {},
                     onSignOut = {
                         isGuestMode = false
-                        if (isLocalDeviceSession) {
-                            scope.launch { appPrefs.setLocalAccountActive(false) }
-                        }
                     },
                     onExitGuestToAuth = {
                         isGuestMode = false
-                        if (isLocalDeviceSession) {
-                            scope.launch { appPrefs.setLocalAccountActive(false) }
-                        }
                     },
                     onSwitchAccountForAdmin = {
                         isGuestMode = false
-                        if (isLocalDeviceSession) {
-                            scope.launch { appPrefs.setLocalAccountActive(false) }
-                        }
                         showAdminLoginRoute = true
                     },
                     onReplayIntro = {
@@ -341,6 +375,8 @@ fun AppNavigation(
                 AuthenticatedAcademyShell(
                     viewModel = viewModel,
                     initialSecondaryAdmin = openAdminAfterSignIn,
+                    pendingNotificationRoute = pendingNotificationRoute,
+                    onConsumeNotificationRoute = onConsumeNotificationRoute,
                     onConsumeInitialAdmin = { openAdminAfterSignIn = false },
                     onSignOut = {
                         openAdminAfterSignIn = false
@@ -371,6 +407,8 @@ fun AppNavigation(
 private fun AuthenticatedAcademyShell(
     viewModel: AcademyViewModel,
     initialSecondaryAdmin: Boolean,
+    pendingNotificationRoute: String?,
+    onConsumeNotificationRoute: () -> Unit,
     onConsumeInitialAdmin: () -> Unit,
     onSignOut: () -> Unit,
     onExitGuestToAuth: () -> Unit,
@@ -385,11 +423,17 @@ private fun AuthenticatedAcademyShell(
     val fitnessState by viewModel.fitnessLogs.collectAsStateWithLifecycle()
     val aiHistoryState by viewModel.aiConversations.collectAsStateWithLifecycle()
     val syllabusState by viewModel.syllabusProgress.collectAsStateWithLifecycle()
+    val savedQuestionsState by viewModel.savedQuestions.collectAsStateWithLifecycle()
+    val forumThreadsState by viewModel.forumThreads.collectAsStateWithLifecycle()
+    val selectedForumThreadId by viewModel.selectedForumThreadId.collectAsStateWithLifecycle()
+    val forumRepliesState by viewModel.forumReplies.collectAsStateWithLifecycle()
     val recruitmentsState by viewModel.remoteRecruitments.collectAsStateWithLifecycle()
     val selectedRoomId by viewModel.selectedRoomId.collectAsStateWithLifecycle()
     val roomMessagesState by viewModel.roomMessages.collectAsStateWithLifecycle()
     val leaderboardExam by viewModel.leaderboardExam.collectAsStateWithLifecycle()
     val leaderboardState by viewModel.leaderboardEntries.collectAsStateWithLifecycle()
+    val toppersExamFilter by viewModel.toppersExamFilter.collectAsStateWithLifecycle()
+    val topperStandingsState by viewModel.topperStandings.collectAsStateWithLifecycle()
     val activeExam by viewModel.activeExam.collectAsStateWithLifecycle()
     val lastResult by viewModel.lastExamResult.collectAsStateWithLifecycle()
     val aiSolverState by viewModel.aiSolverState.collectAsStateWithLifecycle()
@@ -397,11 +441,36 @@ private fun AuthenticatedAcademyShell(
     val adminAuthState by viewModel.adminAuthState.collectAsStateWithLifecycle()
     val adminReports by viewModel.adminReports.collectAsStateWithLifecycle()
     val adminAuditLogs by viewModel.adminAuditLogs.collectAsStateWithLifecycle()
+    val notificationsState by viewModel.academyNotifications.collectAsStateWithLifecycle()
+    val adminNotifications by viewModel.adminNotifications.collectAsStateWithLifecycle()
+    val isSendingNotification by viewModel.isSendingNotification.collectAsStateWithLifecycle()
     val banner by viewModel.actionBanner.collectAsStateWithLifecycle()
     val isSavingProfile by viewModel.isSavingProfile.collectAsStateWithLifecycle()
     val paymentOrdersState by viewModel.paymentOrders.collectAsStateWithLifecycle()
     val checkoutState by viewModel.checkoutState.collectAsStateWithLifecycle()
-    val hostActivity = LocalContext.current as? Activity
+    val hostContext = LocalContext.current
+    val hostActivity = hostContext as? Activity
+    var notificationPromptedThisSession by remember { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.setNotificationsEnabled(true)
+        }
+    }
+
+    LaunchedEffect(viewModel.currentUserId, prefs.notificationsEnabled) {
+        if (
+            viewModel.currentUserId != null &&
+            prefs.notificationsEnabled &&
+            !notificationPromptedThisSession &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !AcademyNotificationHelper.hasNotificationPermission(hostContext)
+        ) {
+            notificationPromptedThisSession = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     val profile = (profileState as? UiState.Success)?.data
     val privateInfo = (privateInfoState as? UiState.Success)?.data
@@ -410,10 +479,17 @@ private fun AuthenticatedAcademyShell(
     val fitnessLogs = (fitnessState as? UiState.Success)?.data.orEmpty()
     val aiHistory = (aiHistoryState as? UiState.Success)?.data.orEmpty()
     val syllabusProgress = (syllabusState as? UiState.Success)?.data.orEmpty()
+    val savedQuestions = (savedQuestionsState as? UiState.Success)?.data.orEmpty()
+    val bookmarkedTopicsCount = syllabusProgress.count { it.bookmarked }
+    val totalSavedCount = savedQuestions.size + bookmarkedTopicsCount
     val recruitments = (recruitmentsState as? UiState.Success)?.data.orEmpty()
     val roomMessages = (roomMessagesState as? UiState.Success)?.data.orEmpty()
     val leaderboardEntries = (leaderboardState as? UiState.Success)?.data.orEmpty()
     val paymentOrders = (paymentOrdersState as? UiState.Success)?.data.orEmpty()
+    val notifications = (notificationsState as? UiState.Success)?.data.orEmpty()
+    val unreadNotificationsCount = remember(notifications, prefs.lastSeenNotificationMs) {
+        notifications.count { (it.createdAt?.toDate()?.time ?: 0L) > prefs.lastSeenNotificationMs }
+    }
 
     var currentTab by remember { mutableStateOf(TopDestination.DASHBOARD) }
     var secondaryRoute by remember {
@@ -426,6 +502,78 @@ private fun AuthenticatedAcademyShell(
             secondaryRoute = SecondaryRoute.ADMIN
             viewModel.verifyAdminAccess()
             onConsumeInitialAdmin()
+        }
+    }
+
+    LaunchedEffect(
+        notifications.firstOrNull()?.id,
+        notifications.firstOrNull()?.createdAt,
+        prefs.notificationsEnabled,
+        prefs.lastNotifiedBroadcastId,
+        viewModel.currentUserId
+    ) {
+        val latest = notifications.firstOrNull() ?: return@LaunchedEffect
+        val createdMs = latest.createdAt?.toDate()?.time ?: return@LaunchedEffect
+        if (
+            viewModel.currentUserId != null &&
+            prefs.notificationsEnabled &&
+            latest.id.isNotBlank() &&
+            latest.id != prefs.lastNotifiedBroadcastId
+        ) {
+            val isRecent = (System.currentTimeMillis() - createdMs) <= 24L * 60L * 60L * 1000L
+            if (isRecent && createdMs > prefs.lastSeenNotificationMs) {
+                AcademyNotificationHelper.showNotification(
+                    context = hostContext,
+                    type = AcademyNotificationHelper.TYPE_ADMIN_BROADCAST,
+                    title = latest.title,
+                    body = latest.body,
+                    route = latest.targetRoute.ifBlank { "notifications" }
+                )
+            }
+            viewModel.markBroadcastDelivered(latest.id)
+        }
+    }
+
+    LaunchedEffect(pendingNotificationRoute) {
+        when (pendingNotificationRoute) {
+            "dashboard" -> {
+                secondaryRoute = SecondaryRoute.NONE
+                currentTab = TopDestination.DASHBOARD
+                onConsumeNotificationRoute()
+            }
+            "notifications" -> {
+                secondaryRoute = SecondaryRoute.NOTIFICATIONS
+                onConsumeNotificationRoute()
+            }
+            "tests" -> {
+                secondaryRoute = SecondaryRoute.NONE
+                currentTab = TopDestination.TESTS
+                onConsumeNotificationRoute()
+            }
+            "subscription" -> {
+                secondaryRoute = SecondaryRoute.SUBSCRIPTION
+                onConsumeNotificationRoute()
+            }
+            "profile" -> {
+                secondaryRoute = SecondaryRoute.PROFILE
+                onConsumeNotificationRoute()
+            }
+            "recruitments" -> {
+                secondaryRoute = SecondaryRoute.RECRUITMENTS
+                onConsumeNotificationRoute()
+            }
+            "forum" -> {
+                secondaryRoute = SecondaryRoute.FORUM
+                onConsumeNotificationRoute()
+            }
+            "saved" -> {
+                secondaryRoute = SecondaryRoute.SAVED
+                onConsumeNotificationRoute()
+            }
+            "toppers" -> {
+                secondaryRoute = SecondaryRoute.TOPPERS_LEADERBOARD
+                onConsumeNotificationRoute()
+            }
         }
     }
 
@@ -446,17 +594,32 @@ private fun AuthenticatedAcademyShell(
     val examSession = activeExam
     if (examSession != null) {
         Scaffold(
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(snackbarHostState) }
         ) { innerPadding ->
             Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                val activeSavedQuestionIds = remember(savedQuestions, examSession.bundle.meta.id) {
+                    savedQuestions
+                        .filter { it.testId == examSession.bundle.meta.id }
+                        .map { it.questionId }
+                        .toSet()
+                }
                 LiveExamScreen(
                     session = examSession,
                     initialLanguage = prefs.language,
+                    savedQuestionIds = activeSavedQuestionIds,
                     onSelectOption = viewModel::selectOption,
                     onToggleReview = viewModel::toggleMarkForReview,
+                    onToggleBookmarkQuestion = { q ->
+                        viewModel.toggleQuestionBookmark(
+                            testId = examSession.bundle.meta.id,
+                            testTitle = examSession.bundle.meta.title,
+                            question = q
+                        )
+                    },
                     onNavigateQuestion = viewModel::navigateToQuestion,
                     onSubmitTest = { viewModel.submitActiveTest(false) },
+                    onAutoSubmit = { viewModel.submitActiveTest(true) },
                     onExitTest = viewModel::cancelActiveTest
                 )
             }
@@ -487,10 +650,14 @@ private fun AuthenticatedAcademyShell(
                 navigationIcon = {
                     if (secondaryRoute != SecondaryRoute.NONE) {
                         IconButton(onClick = {
-                            if (secondaryRoute == SecondaryRoute.RESULT) {
-                                viewModel.clearLastExamResult()
+                            if (secondaryRoute == SecondaryRoute.FORUM && selectedForumThreadId != null) {
+                                viewModel.selectForumThread(null)
+                            } else {
+                                if (secondaryRoute == SecondaryRoute.RESULT) {
+                                    viewModel.clearLastExamResult()
+                                }
+                                secondaryRoute = SecondaryRoute.NONE
                             }
-                            secondaryRoute = SecondaryRoute.NONE
                         }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                         }
@@ -503,6 +670,27 @@ private fun AuthenticatedAcademyShell(
                             modifier = Modifier.testTag("topbar_guest_signin_button")
                         ) {
                             Text("Sign In")
+                        }
+                    }
+                    if (secondaryRoute != SecondaryRoute.NOTIFICATIONS) {
+                        IconButton(
+                            onClick = { secondaryRoute = SecondaryRoute.NOTIFICATIONS },
+                            modifier = Modifier.testTag("topbar_notifications_button")
+                        ) {
+                            BadgedBox(
+                                badge = {
+                                    if (unreadNotificationsCount > 0) {
+                                        Badge(modifier = Modifier.testTag("topbar_notifications_badge")) {
+                                            Text(if (unreadNotificationsCount > 9) "9+" else unreadNotificationsCount.toString())
+                                        }
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Notifications,
+                                    contentDescription = "Notifications"
+                                )
+                            }
                         }
                     }
                     if (secondaryRoute != SecondaryRoute.PROFILE) {
@@ -530,9 +718,13 @@ private fun AuthenticatedAcademyShell(
                         Text(
                             text = when (secondaryRoute) {
                                 SecondaryRoute.NONE -> AppCopy.appTitle(lang)
+                                SecondaryRoute.NOTIFICATIONS -> "Notifications"
+                                SecondaryRoute.TOPPERS_LEADERBOARD -> "Toppers Leaderboard"
                                 SecondaryRoute.SYLLABUS -> "Syllabus"
                                 SecondaryRoute.RECRUITMENTS -> "Recruitments"
                                 SecondaryRoute.COMMUNITY -> "Community & Ranks"
+                                SecondaryRoute.FORUM -> "Community Forum"
+                                SecondaryRoute.SAVED -> "Saved Resources"
                                 SecondaryRoute.PROFILE -> "User Profile"
                                 SecondaryRoute.SUBSCRIPTION -> "Pro Plans"
                                 SecondaryRoute.ADMIN -> "Admin Console"
@@ -632,10 +824,55 @@ private fun AuthenticatedAcademyShell(
             ) {
                 Box(modifier = Modifier.widthIn(max = 840.dp).fillMaxSize()) {
                     when (secondaryRoute) {
+                        SecondaryRoute.NOTIFICATIONS -> NotificationsScreen(
+                            language = lang,
+                            notificationsState = notificationsState,
+                            lastSeenNotificationMs = prefs.lastSeenNotificationMs,
+                            isGuestMode = viewModel.isGuestMode,
+                            onSignInClick = onExitGuestToAuth,
+                            onMarkAllSeen = viewModel::markNotificationsSeen,
+                            onNavigateRoute = { route ->
+                                when (route) {
+                                    "dashboard" -> {
+                                        secondaryRoute = SecondaryRoute.NONE
+                                        currentTab = TopDestination.DASHBOARD
+                                    }
+                                    "tests" -> {
+                                        secondaryRoute = SecondaryRoute.NONE
+                                        currentTab = TopDestination.TESTS
+                                    }
+                                    "recruitments" -> secondaryRoute = SecondaryRoute.RECRUITMENTS
+                                    "forum" -> secondaryRoute = SecondaryRoute.FORUM
+                                    "saved" -> secondaryRoute = SecondaryRoute.SAVED
+                                    "subscription" -> secondaryRoute = SecondaryRoute.SUBSCRIPTION
+                                    "profile" -> secondaryRoute = SecondaryRoute.PROFILE
+                                    "toppers" -> secondaryRoute = SecondaryRoute.TOPPERS_LEADERBOARD
+                                    else -> {
+                                        secondaryRoute = SecondaryRoute.NONE
+                                        currentTab = TopDestination.DASHBOARD
+                                    }
+                                }
+                            }
+                        )
+                        SecondaryRoute.TOPPERS_LEADERBOARD -> ToppersLeaderboardScreen(
+                            language = lang,
+                            standingsState = topperStandingsState,
+                            selectedExamFilter = toppersExamFilter,
+                            currentUserId = viewModel.currentUserId ?: profile?.userId ?: "guest",
+                            currentUserDistrict = profile?.district.orEmpty(),
+                            isGuestMode = viewModel.isGuestMode,
+                            onSelectExamFilter = viewModel::selectToppersExamFilter,
+                            onStartMockTest = {
+                                secondaryRoute = SecondaryRoute.NONE
+                                currentTab = TopDestination.TESTS
+                            },
+                            onSignInClick = onExitGuestToAuth
+                        )
                         SecondaryRoute.SYLLABUS -> SyllabusScreen(
                             language = lang,
                             progressList = syllabusProgress,
-                            onToggleTopic = viewModel::toggleSyllabusTopic
+                            onToggleTopic = viewModel::toggleSyllabusTopic,
+                            onOpenSavedResources = { secondaryRoute = SecondaryRoute.SAVED }
                         )
                         SecondaryRoute.RECRUITMENTS -> RecruitmentsScreen(
                             language = lang,
@@ -655,6 +892,35 @@ private fun AuthenticatedAcademyShell(
                             onDeleteMessage = viewModel::deleteCommunityMessage,
                             onReportMessage = viewModel::reportCommunityMessage,
                             onSelectLeaderboardExam = viewModel::selectLeaderboardExam
+                        )
+                        SecondaryRoute.FORUM -> CommunityForumScreen(
+                            language = lang,
+                            currentUserId = viewModel.currentUserId,
+                            threadsState = forumThreadsState,
+                            selectedThreadId = selectedForumThreadId,
+                            repliesState = forumRepliesState,
+                            isGuestMode = viewModel.currentUserId == null,
+                            onSignInClick = onExitGuestToAuth,
+                            onSelectThread = viewModel::selectForumThread,
+                            onCreateThread = viewModel::createForumThread,
+                            onDeleteThread = viewModel::deleteForumThread,
+                            onPostReply = viewModel::postForumReply,
+                            onDeleteReply = viewModel::deleteForumReply
+                        )
+                        SecondaryRoute.SAVED -> SavedResourcesScreen(
+                            language = lang,
+                            syllabusProgress = syllabusProgress,
+                            savedQuestions = savedQuestions,
+                            isGuestMode = viewModel.currentUserId == null,
+                            onSignInClick = onExitGuestToAuth,
+                            onToggleTopic = viewModel::toggleSyllabusTopic,
+                            onRemoveSavedQuestion = viewModel::removeSavedQuestion,
+                            onUpdateRevisionNote = viewModel::updateSavedQuestionNote,
+                            onOpenSyllabus = { secondaryRoute = SecondaryRoute.SYLLABUS },
+                            onOpenTests = {
+                                secondaryRoute = SecondaryRoute.NONE
+                                currentTab = TopDestination.TESTS
+                            }
                         )
                         SecondaryRoute.PROFILE -> UserProfileScreen(
                             prefs = prefs,
@@ -692,11 +958,15 @@ private fun AuthenticatedAcademyShell(
                                 is AdminAuthState.Authorized -> AdminPanelScreen(
                                     reports = adminReports,
                                     auditLogs = adminAuditLogs,
+                                    sentNotifications = adminNotifications,
+                                    isSendingNotification = isSendingNotification,
                                     onLoadData = viewModel::loadAdminDashboardData,
                                     onSeedDemoTest = viewModel::adminSeedDemoTestToFirestore,
                                     onPublishTest = viewModel::adminPublishTest,
                                     onPublishRecruitment = viewModel::adminPublishRecruitment,
-                                    onResolveReport = viewModel::adminResolveReport
+                                    onResolveReport = viewModel::adminResolveReport,
+                                    onSendCustomNotification = viewModel::adminSendCustomNotification,
+                                    onDeleteNotification = viewModel::adminDeleteNotification
                                 )
                                 else -> AdminLoginScreen(
                                     language = lang,
@@ -712,11 +982,25 @@ private fun AuthenticatedAcademyShell(
                         }
                         SecondaryRoute.RESULT -> {
                             lastResult?.let { summary ->
+                                val resultSavedIds = remember(savedQuestions, summary.bundle.meta.id) {
+                                    savedQuestions
+                                        .filter { it.testId == summary.bundle.meta.id }
+                                        .map { it.questionId }
+                                        .toSet()
+                                }
                                 TestResultScreen(
                                     summary = summary,
                                     language = lang,
                                     candidateName = profile?.username ?: viewModel.currentUserDisplayName.ifBlank { "Cadet" },
                                     isGuestMode = viewModel.isGuestMode,
+                                    savedQuestionIds = resultSavedIds,
+                                    onToggleBookmarkQuestion = { q ->
+                                        viewModel.toggleQuestionBookmark(
+                                            testId = summary.bundle.meta.id,
+                                            testTitle = summary.bundle.meta.title,
+                                            question = q
+                                        )
+                                    },
                                     onSignInClick = onExitGuestToAuth,
                                     onDone = {
                                         viewModel.clearLastExamResult()
@@ -733,6 +1017,8 @@ private fun AuthenticatedAcademyShell(
                                     attempts = attempts,
                                     fitnessLogs = fitnessLogs,
                                     recruitments = recruitments,
+                                    notifications = notifications,
+                                    unreadNotificationsCount = unreadNotificationsCount,
                                     isGuestMode = viewModel.isGuestMode,
                                     onSignInClick = onExitGuestToAuth,
                                     onStartContinueLearning = { viewModel.startTest(SeedCatalog.demoTests.first()) },
@@ -742,15 +1028,20 @@ private fun AuthenticatedAcademyShell(
                                     onOpenSyllabus = { secondaryRoute = SecondaryRoute.SYLLABUS },
                                     onOpenRecruitments = { secondaryRoute = SecondaryRoute.RECRUITMENTS },
                                     onOpenCommunity = { secondaryRoute = SecondaryRoute.COMMUNITY },
-                                    onOpenLeaderboard = { secondaryRoute = SecondaryRoute.COMMUNITY },
+                                    onOpenForum = { secondaryRoute = SecondaryRoute.FORUM },
+                                    onOpenSavedResources = { secondaryRoute = SecondaryRoute.SAVED },
+                                    onOpenNotifications = { secondaryRoute = SecondaryRoute.NOTIFICATIONS },
+                                    onOpenLeaderboard = { secondaryRoute = SecondaryRoute.TOPPERS_LEADERBOARD },
                                     onOpenSubscription = { secondaryRoute = SecondaryRoute.SUBSCRIPTION }
                                 )
                                 TopDestination.TESTS -> TestCategoriesScreen(
                                     language = lang,
                                     isPremiumUser = isPremium,
                                     remoteTests = remoteTests,
+                                    savedQuestionsCount = savedQuestions.size,
                                     onStartTest = viewModel::startTest,
-                                    onUpgradeClick = { secondaryRoute = SecondaryRoute.SUBSCRIPTION }
+                                    onUpgradeClick = { secondaryRoute = SecondaryRoute.SUBSCRIPTION },
+                                    onOpenSavedResources = { secondaryRoute = SecondaryRoute.SAVED }
                                 )
                                 TopDestination.AI_SOLVER -> AiSolverScreen(
                                     language = lang,
@@ -764,17 +1055,24 @@ private fun AuthenticatedAcademyShell(
                                     language = lang,
                                     logs = fitnessLogs,
                                     aiFitnessState = aiFitnessState,
-                                    onAddLog = viewModel::addFitnessLog,
+                                    onAddLog = { type, distM, durSec, notes, distCm ->
+                                        viewModel.addFitnessLog(type, distM, durSec, notes, distCm)
+                                    },
                                     onDeleteLog = viewModel::deleteFitnessLog,
                                     onRequestAiPlan = viewModel::requestAiFitnessGuidance
                                 )
                                 TopDestination.MORE -> MoreHubScreen(
                                     language = lang,
                                     isAdmin = viewModel.isAdminUser,
+                                    savedResourcesCount = totalSavedCount,
+                                    unreadNotificationsCount = unreadNotificationsCount,
+                                    onOpenNotifications = { secondaryRoute = SecondaryRoute.NOTIFICATIONS },
                                     onOpenSyllabus = { secondaryRoute = SecondaryRoute.SYLLABUS },
                                     onOpenRecruitments = { secondaryRoute = SecondaryRoute.RECRUITMENTS },
+                                    onOpenForum = { secondaryRoute = SecondaryRoute.FORUM },
+                                    onOpenSavedResources = { secondaryRoute = SecondaryRoute.SAVED },
                                     onOpenCommunity = { secondaryRoute = SecondaryRoute.COMMUNITY },
-                                    onOpenLeaderboard = { secondaryRoute = SecondaryRoute.COMMUNITY },
+                                    onOpenLeaderboard = { secondaryRoute = SecondaryRoute.TOPPERS_LEADERBOARD },
                                     onOpenSubscription = { secondaryRoute = SecondaryRoute.SUBSCRIPTION },
                                     onOpenProfile = { secondaryRoute = SecondaryRoute.PROFILE },
                                     onOpenAdmin = { secondaryRoute = SecondaryRoute.ADMIN }

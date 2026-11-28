@@ -18,15 +18,20 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AdminPanelSettings
+import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Payment
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.QuestionAnswer
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -60,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import com.example.core.AppLanguage
 import com.example.core.localized
 import com.example.data.SeedCatalog
+import com.example.model.AcademyNotification
 import com.example.model.AuditLog
 import com.example.model.ModerationReport
 import com.example.model.PaymentOrder
@@ -69,13 +75,20 @@ import com.example.ui.theme.KhakiGold
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SaffronPrimary
 import com.example.viewmodel.CheckoutUiState
+import java.text.SimpleDateFormat
+import java.util.Locale
 
 @Composable
 fun MoreHubScreen(
     language: AppLanguage,
     isAdmin: Boolean,
+    savedResourcesCount: Int = 0,
+    unreadNotificationsCount: Int = 0,
+    onOpenNotifications: () -> Unit = {},
     onOpenSyllabus: () -> Unit,
     onOpenRecruitments: () -> Unit,
+    onOpenForum: () -> Unit,
+    onOpenSavedResources: () -> Unit,
     onOpenCommunity: () -> Unit,
     onOpenLeaderboard: () -> Unit,
     onOpenSubscription: () -> Unit,
@@ -93,10 +106,50 @@ fun MoreHubScreen(
                 style = MaterialTheme.typography.headlineSmall
             )
         }
+        item {
+            val subtitle = if (unreadNotificationsCount > 0) {
+                "$unreadNotificationsCount unread admin announcements & exam alerts"
+            } else {
+                "Admin announcements, mock test alerts & academy notices"
+            }
+            HubMenuTile(
+                Icons.Default.NotificationsActive,
+                localized(language, "Academy Notifications", "એકેડેમી સૂચનાઓ"),
+                subtitle,
+                onOpenNotifications,
+                modifier = Modifier.testTag("hub_notifications_tile")
+            )
+        }
+        item {
+            HubMenuTile(
+                Icons.Default.QuestionAnswer,
+                localized(language, "Community Forum", "કોમ્યુનિટી ફોરમ"),
+                "Post questions & study tips with peer aspirants",
+                onOpenForum,
+                modifier = Modifier.testTag("hub_forum_tile")
+            )
+        }
+        item {
+            HubMenuTile(
+                Icons.Default.Bookmarks,
+                localized(language, "Saved Resources", "સાચવેલ સંસાધનો"),
+                "$savedResourcesCount bookmarked study topics & mock test questions",
+                onOpenSavedResources,
+                modifier = Modifier.testTag("hub_saved_tile")
+            )
+        }
         item { HubMenuTile(Icons.Default.MenuBook, localized(language, "Syllabus & Study Material", "અભ્યાસક્રમ અને મટિરિયલ"), "PSI, LRD, Jail Sepoy weightage & progress", onOpenSyllabus) }
         item { HubMenuTile(Icons.Default.Campaign, localized(language, "Recruitment Notifications", "ભરતી જાહેરાતો"), "GPRB, GPSC, GSSSB updates & official portal links", onOpenRecruitments) }
         item { HubMenuTile(Icons.Default.Forum, localized(language, "Community Discussions", "વિદ્યાર્થી ચર્ચા"), "Room-based Q&A with username-only privacy", onOpenCommunity) }
-        item { HubMenuTile(Icons.Default.EmojiEvents, localized(language, "Practice Leaderboard", "પ્રેક્ટિસ લીડરબોર્ડ"), "Exam-wise & district practice rankings", onOpenLeaderboard) }
+        item {
+            HubMenuTile(
+                Icons.Default.EmojiEvents,
+                localized(language, "Toppers Leaderboard", "ટોપર્સ લીડરબોર્ડ"),
+                "Cumulative mock test rankings & district toppers",
+                onOpenLeaderboard,
+                modifier = Modifier.testTag("hub_toppers_leaderboard_tile")
+            )
+        }
         item { HubMenuTile(Icons.Default.Star, localized(language, "Subscription Plans", "સબસ્ક્રિપ્શન પ્લાન"), "Free Cadet vs Pro Plans (₹199 - ₹1,299)", onOpenSubscription) }
         item { HubMenuTile(Icons.Default.Person, localized(language, "Profile & Settings", "પ્રોફાઇલ અને સેટિંગ્સ"), "District, target exam, language & theme", onOpenProfile) }
         if (isAdmin) {
@@ -113,11 +166,17 @@ fun MoreHubScreen(
 }
 
 @Composable
-private fun HubMenuTile(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
+private fun HubMenuTile(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
     ) {
@@ -511,7 +570,7 @@ fun SubscriptionPlansScreen(
                 text = {
                     Text(
                         "Selected: ${state.plan.nameEn} (₹${state.plan.priceInr}).\n\n" +
-                            "To accept real payments, set RAZORPAY_KEY_ID and HTTPS PAYMENT_BACKEND_URL in AI Studio Settings -> Secrets, and deploy the Firebase Cloud Functions with RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and RAZORPAY_WEBHOOK_SECRET."
+                            "Online payment gateway setup is not completed yet. Configure the publishable checkout key and HTTPS backend URL in Settings -> Secrets and deploy your payment backend functions to accept real payments."
                     )
                 },
                 confirmButton = {
@@ -534,13 +593,23 @@ fun SubscriptionPlansScreen(
 fun AdminPanelScreen(
     reports: List<ModerationReport>,
     auditLogs: List<AuditLog>,
+    sentNotifications: List<AcademyNotification> = emptyList(),
+    isSendingNotification: Boolean = false,
     onLoadData: () -> Unit,
     onSeedDemoTest: () -> Unit,
     onPublishTest: (title: String, examType: String, category: String, subject: String, difficulty: String, durationMin: Long, totalMarks: Double, premium: Boolean) -> Unit,
     onPublishRecruitment: (title: String, dept: String, advtNo: String, examType: String, vacancies: String, lastDate: String, officialSource: Boolean) -> Unit,
-    onResolveReport: (ModerationReport, Boolean) -> Unit
+    onResolveReport: (ModerationReport, Boolean) -> Unit,
+    onSendCustomNotification: (title: String, body: String, category: String, targetRoute: String, targetAudience: String, priority: String) -> Unit = { _, _, _, _, _, _ -> },
+    onDeleteNotification: (String) -> Unit = {}
 ) {
     LaunchedEffect(Unit) { onLoadData() }
+
+    var notifTitle by remember { mutableStateOf("") }
+    var notifBody by remember { mutableStateOf("") }
+    var notifCategory by remember { mutableStateOf("announcement") }
+    var notifRoute by remember { mutableStateOf("dashboard") }
+    var notifHighPriority by remember { mutableStateOf(false) }
 
     var testTitle by remember { mutableStateOf("") }
     var testSubject by remember { mutableStateOf("Indian Constitution") }
@@ -550,6 +619,23 @@ fun AdminPanelScreen(
     var recTitle by remember { mutableStateOf("") }
     var recDept by remember { mutableStateOf("Gujarat Police Recruitment Board") }
     var recAdvt by remember { mutableStateOf("GPRB/2026/02") }
+
+    val notifCategories = listOf(
+        "announcement" to "Announcement",
+        "mock_test" to "Mock Test",
+        "recruitment" to "Recruitment",
+        "exam_result" to "Exam Result",
+        "subscription" to "Plans"
+    )
+    val notifRoutes = listOf(
+        "dashboard" to "Dashboard",
+        "tests" to "Tests",
+        "recruitments" to "Recruitments",
+        "forum" to "Forum",
+        "saved" to "Saved",
+        "subscription" to "Pro Plans"
+    )
+    val dateFmt = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.US) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -561,6 +647,179 @@ fun AdminPanelScreen(
                 Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = KhakiGold)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Super Admin Control Console", style = MaterialTheme.typography.headlineSmall)
+            }
+        }
+
+        // Custom Broadcast Notification to All Users
+        item {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("admin_custom_notification_card")
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.NotificationsActive, contentDescription = null, tint = SaffronPrimary)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
+                                Text("Broadcast Custom Notification", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = "Sends in-app alert & push notification to all app users",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Surface(
+                            color = EmeraldSuccess.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = "ALL USERS",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldSuccess,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = notifTitle,
+                        onValueChange = { if (it.length <= 120) notifTitle = it },
+                        label = { Text("Notification Title (min 3 chars)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("admin_notif_title_input")
+                    )
+
+                    OutlinedTextField(
+                        value = notifBody,
+                        onValueChange = { if (it.length <= 600) notifBody = it },
+                        label = { Text("Message to All Cadets (min 5 chars)") },
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("admin_notif_body_input")
+                    )
+
+                    Text("Category", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(notifCategories) { (code, label) ->
+                            FilterChip(
+                                selected = notifCategory == code,
+                                onClick = { notifCategory = code },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag("admin_notif_cat_$code")
+                            )
+                        }
+                    }
+
+                    Text("Open Screen on Tap", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(notifRoutes) { (code, label) ->
+                            FilterChip(
+                                selected = notifRoute == code,
+                                onClick = { notifRoute = code },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag("admin_notif_route_$code")
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Important / High Priority Alert", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "Highlights with IMPORTANT badge & high-priority delivery",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = notifHighPriority,
+                            onCheckedChange = { notifHighPriority = it },
+                            modifier = Modifier.testTag("admin_notif_priority_switch")
+                        )
+                    }
+
+                    if (notifTitle.isNotBlank() || notifBody.isNotBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "PREVIEW • ${notifCategory.uppercase()}${if (notifHighPriority) " • IMPORTANT" else ""}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SaffronPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = notifTitle.ifBlank { "Notification Title" },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = notifBody.ifBlank { "Notification message preview..." },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    val canSendNotif = notifTitle.trim().length >= 3 && notifBody.trim().length >= 5 && !isSendingNotification
+                    Button(
+                        onClick = {
+                            onSendCustomNotification(
+                                notifTitle.trim(),
+                                notifBody.trim(),
+                                notifCategory,
+                                notifRoute,
+                                "all",
+                                if (notifHighPriority) "high" else "normal"
+                            )
+                            notifTitle = ""
+                            notifBody = ""
+                            notifHighPriority = false
+                        },
+                        enabled = canSendNotif,
+                        colors = ButtonDefaults.buttonColors(containerColor = SaffronPrimary, contentColor = Color.White),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("admin_send_notification_button")
+                    ) {
+                        if (isSendingNotification) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Sending Broadcast...")
+                        } else {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Send Notification to All Users")
+                        }
+                    }
+                }
             }
         }
 
@@ -613,6 +872,51 @@ fun AdminPanelScreen(
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("Publish Notice") }
+                }
+            }
+        }
+
+        // Sent Broadcast Notifications History
+        if (sentNotifications.isNotEmpty()) {
+            item {
+                Text("Sent Broadcast Notifications (${sentNotifications.size})", style = MaterialTheme.typography.titleLarge)
+            }
+            items(sentNotifications.take(15), key = { it.id }) { notif ->
+                val timeStr = notif.createdAt?.toDate()?.let { dateFmt.format(it) } ?: "Just now"
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("admin_sent_notif_${notif.id}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "${notif.category.uppercase()} • ${notif.targetRoute} • $timeStr",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SaffronPrimary
+                            )
+                            Text(notif.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = notif.body,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        androidx.compose.material3.IconButton(
+                            onClick = { onDeleteNotification(notif.id) },
+                            modifier = Modifier.testTag("admin_delete_notif_${notif.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Delete,
+                                contentDescription = "Delete broadcast notification",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
                 }
             }
         }

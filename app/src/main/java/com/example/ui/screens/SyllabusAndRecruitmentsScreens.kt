@@ -42,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.core.AppLanguage
@@ -57,10 +58,12 @@ import com.example.ui.theme.SaffronPrimary
 fun SyllabusScreen(
     language: AppLanguage,
     progressList: List<SyllabusProgress>,
-    onToggleTopic: (topicId: String, examId: String, subjectId: String, completed: Boolean, bookmarked: Boolean) -> Unit
+    onToggleTopic: (topicId: String, examId: String, subjectId: String, completed: Boolean, bookmarked: Boolean) -> Unit,
+    onOpenSavedResources: () -> Unit = {}
 ) {
     var selectedExam by remember { mutableStateOf("ALL") }
     val progressMap = remember(progressList) { progressList.associateBy { it.topicId } }
+    val bookmarkedCount = remember(progressList) { progressList.count { it.bookmarked } }
 
     val topics = remember(selectedExam) {
         if (selectedExam == "ALL") SeedCatalog.syllabusTopics
@@ -75,13 +78,35 @@ fun SyllabusScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.MenuBook, contentDescription = null, tint = SaffronPrimary)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = localized(language, "Syllabus & Study Plan", "અભ્યાસક્રમ અને સ્ટડી પ્લાન"),
-                    style = MaterialTheme.typography.headlineSmall
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.MenuBook, contentDescription = null, tint = SaffronPrimary)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = localized(language, "Syllabus & Study Plan", "અભ્યાસક્રમ અને સ્ટડી પ્લાન"),
+                        style = MaterialTheme.typography.headlineSmall
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenSavedResources,
+                    modifier = Modifier.testTag("open_saved_from_syllabus_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bookmark,
+                        contentDescription = null,
+                        tint = SaffronPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Saved ($bookmarkedCount)")
+                }
             }
             Spacer(modifier = Modifier.height(10.dp))
             Card(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
@@ -159,7 +184,8 @@ fun SyllabusScreen(
                         IconButton(
                             onClick = {
                                 onToggleTopic(topic.id, topic.examType, topic.subject, isCompleted, !isBookmarked)
-                            }
+                            },
+                            modifier = Modifier.testTag("bookmark_topic_${topic.id}")
                         ) {
                             Icon(
                                 imageVector = if (isBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
@@ -270,7 +296,10 @@ fun RecruitmentsScreen(
                         OutlinedButton(
                             onClick = {
                                 runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.officialUrl)))
+                                    val parsed = Uri.parse(item.officialUrl.trim())
+                                    if (parsed.scheme.equals("https", ignoreCase = true) && !parsed.host.isNullOrBlank()) {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, parsed))
+                                    }
                                 }
                             },
                             modifier = Modifier.fillMaxWidth()

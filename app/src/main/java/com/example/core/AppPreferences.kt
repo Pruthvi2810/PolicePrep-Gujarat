@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -33,7 +34,9 @@ data class LocalAccountProfile(
     val reservationCategory: String = "GENERAL",
     val district: String = "Gandhinagar",
     val gender: String = "Male",
-    val dob: String = ""
+    val dob: String = "",
+    val otpVerified: Boolean = false,
+    val otpChannel: String = ""
 )
 
 data class UserPrefsState(
@@ -44,6 +47,8 @@ data class UserPrefsState(
     val notificationsEnabled: Boolean = true,
     val examAlertsEnabled: Boolean = true,
     val communityAlertsEnabled: Boolean = true,
+    val lastSeenNotificationMs: Long = 0L,
+    val lastNotifiedBroadcastId: String = "",
     val localAccount: LocalAccountProfile = LocalAccountProfile()
 )
 
@@ -56,6 +61,8 @@ class AppPreferences(private val context: Context) {
         val NOTIFICATIONS_ENABLED = booleanPreferencesKey("notifications_enabled")
         val EXAM_ALERTS = booleanPreferencesKey("exam_alerts")
         val COMMUNITY_ALERTS = booleanPreferencesKey("community_alerts")
+        val LAST_SEEN_NOTIFICATION_MS = longPreferencesKey("last_seen_notification_ms")
+        val LAST_NOTIFIED_BROADCAST_ID = stringPreferencesKey("last_notified_broadcast_id")
 
         val LOCAL_HAS_ACCOUNT = booleanPreferencesKey("local_has_account")
         val LOCAL_IS_ACTIVE = booleanPreferencesKey("local_is_active")
@@ -71,6 +78,8 @@ class AppPreferences(private val context: Context) {
         val LOCAL_DISTRICT = stringPreferencesKey("local_district")
         val LOCAL_GENDER = stringPreferencesKey("local_gender")
         val LOCAL_DOB = stringPreferencesKey("local_dob")
+        val LOCAL_OTP_VERIFIED = booleanPreferencesKey("local_otp_verified")
+        val LOCAL_OTP_CHANNEL = stringPreferencesKey("local_otp_channel")
     }
 
     val prefsFlow: Flow<UserPrefsState> = context.academyDataStore.data.map { prefs ->
@@ -87,6 +96,8 @@ class AppPreferences(private val context: Context) {
             notificationsEnabled = prefs[Keys.NOTIFICATIONS_ENABLED] ?: true,
             examAlertsEnabled = prefs[Keys.EXAM_ALERTS] ?: true,
             communityAlertsEnabled = prefs[Keys.COMMUNITY_ALERTS] ?: true,
+            lastSeenNotificationMs = prefs[Keys.LAST_SEEN_NOTIFICATION_MS] ?: 0L,
+            lastNotifiedBroadcastId = prefs[Keys.LAST_NOTIFIED_BROADCAST_ID] ?: "",
             localAccount = LocalAccountProfile(
                 hasAccount = prefs[Keys.LOCAL_HAS_ACCOUNT] ?: false,
                 isActive = prefs[Keys.LOCAL_IS_ACTIVE] ?: false,
@@ -101,7 +112,9 @@ class AppPreferences(private val context: Context) {
                 reservationCategory = prefs[Keys.LOCAL_CATEGORY] ?: "GENERAL",
                 district = prefs[Keys.LOCAL_DISTRICT] ?: "Gandhinagar",
                 gender = prefs[Keys.LOCAL_GENDER] ?: "Male",
-                dob = prefs[Keys.LOCAL_DOB] ?: ""
+                dob = prefs[Keys.LOCAL_DOB] ?: "",
+                otpVerified = prefs[Keys.LOCAL_OTP_VERIFIED] ?: false,
+                otpChannel = prefs[Keys.LOCAL_OTP_CHANNEL] ?: ""
             )
         )
     }
@@ -134,6 +147,19 @@ class AppPreferences(private val context: Context) {
         context.academyDataStore.edit { it[Keys.COMMUNITY_ALERTS] = enabled }
     }
 
+    suspend fun markNotificationsSeen(timestampMs: Long) {
+        context.academyDataStore.edit { prefs ->
+            val current = prefs[Keys.LAST_SEEN_NOTIFICATION_MS] ?: 0L
+            if (timestampMs > current) {
+                prefs[Keys.LAST_SEEN_NOTIFICATION_MS] = timestampMs
+            }
+        }
+    }
+
+    suspend fun markBroadcastDelivered(notificationId: String) {
+        context.academyDataStore.edit { it[Keys.LAST_NOTIFIED_BROADCAST_ID] = notificationId }
+    }
+
     suspend fun saveLocalAccount(account: LocalAccountProfile) {
         context.academyDataStore.edit { prefs ->
             prefs[Keys.LOCAL_HAS_ACCOUNT] = account.hasAccount
@@ -150,6 +176,8 @@ class AppPreferences(private val context: Context) {
             prefs[Keys.LOCAL_DISTRICT] = account.district
             prefs[Keys.LOCAL_GENDER] = account.gender
             prefs[Keys.LOCAL_DOB] = account.dob.trim().take(20)
+            prefs[Keys.LOCAL_OTP_VERIFIED] = account.otpVerified
+            prefs[Keys.LOCAL_OTP_CHANNEL] = account.otpChannel.trim().take(20)
         }
     }
 
@@ -182,6 +210,8 @@ class AppPreferences(private val context: Context) {
             prefs.remove(Keys.LOCAL_DISTRICT)
             prefs.remove(Keys.LOCAL_GENDER)
             prefs.remove(Keys.LOCAL_DOB)
+            prefs.remove(Keys.LOCAL_OTP_VERIFIED)
+            prefs.remove(Keys.LOCAL_OTP_CHANNEL)
         }
     }
 }

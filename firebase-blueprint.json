@@ -38,6 +38,8 @@
         "dob": { "type": "string" },
         "gender": { "type": "string", "enum": ["Male", "Female", "Other", "Unspecified"] },
         "reservationCategory": { "type": "string", "enum": ["GENERAL", "EWS", "OBC", "SC", "ST", "EX_ARMY", "Unspecified"] },
+        "otpVerified": { "type": "boolean" },
+        "otpChannel": { "type": "string", "enum": ["mobile", "email", "google", ""] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -74,6 +76,7 @@
         "userId": { "type": "string" },
         "activityType": { "type": "string", "enum": ["running", "long_jump", "high_jump", "strength"] },
         "distanceMeters": { "type": "integer" },
+        "distanceCentimeters": { "type": "integer" },
         "durationSeconds": { "type": "integer" },
         "paceSecPerKm": { "type": "integer" },
         "notes": { "type": "string" },
@@ -261,6 +264,98 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "planId", "planTitle", "amountInr", "currency", "provider", "razorpayOrderId", "status", "createdAt", "updatedAt"]
+    },
+    "FcmToken": {
+      "title": "FcmToken",
+      "description": "Device FCM registration token and alert preferences under /users/{userId}/fcm_tokens/{tokenId}.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "token": { "type": "string" },
+        "platform": { "type": "string", "enum": ["android"] },
+        "notificationsEnabled": { "type": "boolean" },
+        "examAlertsEnabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "token", "platform", "notificationsEnabled", "examAlertsEnabled", "createdAt", "updatedAt"]
+    },
+    "ForumThread": {
+      "title": "ForumThread",
+      "description": "Community forum thread for student questions and study tips under /forum_threads/{threadId}.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string" },
+        "authorUsername": { "type": "string" },
+        "threadType": { "type": "string", "enum": ["question", "study_tip"] },
+        "examType": { "type": "string", "enum": ["PSI", "LRD", "JAIL_SEPOY", "GPSC", "GSSSB", "ALL"] },
+        "subject": { "type": "string" },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "replyCount": { "type": "integer" },
+        "status": { "type": "string", "enum": ["active", "flagged", "removed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorUsername", "threadType", "examType", "subject", "title", "body", "replyCount", "status", "createdAt", "updatedAt"]
+    },
+    "ForumReply": {
+      "title": "ForumReply",
+      "description": "Reply to a community forum thread under /forum_threads/{threadId}/replies/{replyId}.",
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string" },
+        "authorId": { "type": "string" },
+        "authorUsername": { "type": "string" },
+        "body": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "flagged", "removed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["threadId", "authorId", "authorUsername", "body", "status", "createdAt", "updatedAt"]
+    },
+    "SavedQuestion": {
+      "title": "SavedQuestion",
+      "description": "Bookmarked mock test question saved for revision under /users/{userId}/saved_questions/{bookmarkId}.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "questionId": { "type": "string" },
+        "testId": { "type": "string" },
+        "testTitle": { "type": "string" },
+        "subject": { "type": "string" },
+        "topic": { "type": "string" },
+        "questionEn": { "type": "string" },
+        "questionGu": { "type": "string" },
+        "optionsEn": { "type": "array", "items": { "type": "string" } },
+        "optionsGu": { "type": "array", "items": { "type": "string" } },
+        "correctIndices": { "type": "array", "items": { "type": "integer" } },
+        "explanationEn": { "type": "string" },
+        "explanationGu": { "type": "string" },
+        "revisionNote": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "questionId", "testId", "testTitle", "subject", "questionEn", "optionsEn", "optionsGu", "correctIndices", "createdAt", "updatedAt"]
+    },
+    "AcademyNotification": {
+      "title": "AcademyNotification",
+      "description": "Custom announcement or alert broadcast by an Admin to all app users under /notifications/{notificationId}.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "category": { "type": "string", "enum": ["announcement", "mock_test", "exam_result", "recruitment", "subscription"] },
+        "targetRoute": { "type": "string", "enum": ["dashboard", "tests", "recruitments", "forum", "saved", "subscription", "profile"] },
+        "targetAudience": { "type": "string", "enum": ["all", "free", "pro", "psi", "lrd"] },
+        "priority": { "type": "string", "enum": ["normal", "high"] },
+        "published": { "type": "boolean" },
+        "createdBy": { "type": "string" },
+        "createdByUsername": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "body", "category", "targetRoute", "targetAudience", "priority", "published", "createdBy", "createdByUsername", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -288,9 +383,17 @@
       "schema": { "$ref": "#/entities/SyllabusProgress" },
       "description": "Topic completion and bookmark progress."
     },
+    "/users/{userId}/saved_questions/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/SavedQuestion" },
+      "description": "Bookmarked mock test questions saved by the student for revision."
+    },
     "/users/{userId}/payment_orders/{orderId}": {
       "schema": { "$ref": "#/entities/PaymentOrder" },
       "description": "Razorpay subscription orders and server verification state."
+    },
+    "/users/{userId}/fcm_tokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/FcmToken" },
+      "description": "Registered Android FCM device tokens for push notifications."
     },
     "/tests/{testId}": {
       "schema": { "$ref": "#/entities/ExamTest" },
@@ -303,6 +406,14 @@
     "/community_rooms/{roomId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/CommunityMessage" },
       "description": "Room-scoped community discussion messages."
+    },
+    "/forum_threads/{threadId}": {
+      "schema": { "$ref": "#/entities/ForumThread" },
+      "description": "Community forum Q&A and study tip threads."
+    },
+    "/forum_threads/{threadId}/replies/{replyId}": {
+      "schema": { "$ref": "#/entities/ForumReply" },
+      "description": "Replies under a community forum thread."
     },
     "/reports/{reportId}": {
       "schema": { "$ref": "#/entities/ModerationReport" },
@@ -319,6 +430,10 @@
     "/audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
       "description": "Immutable administrative audit logs."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AcademyNotification" },
+      "description": "Admin-broadcast custom notifications delivered to all app users."
     }
   }
 }
