@@ -46,6 +46,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish direct APK to Releases
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
