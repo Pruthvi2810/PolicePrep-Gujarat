@@ -21,6 +21,9 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -50,27 +53,43 @@ import com.example.core.localized
 import com.example.data.SeedCatalog
 import com.example.model.RecruitmentNotice
 import com.example.model.SyllabusProgress
+import com.example.model.SyllabusTopicItem
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SaffronPrimary
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SyllabusScreen(
     language: AppLanguage,
     progressList: List<SyllabusProgress>,
     onToggleTopic: (topicId: String, examId: String, subjectId: String, completed: Boolean, bookmarked: Boolean) -> Unit,
-    onOpenSavedResources: () -> Unit = {}
+    onOpenSavedResources: () -> Unit = {},
+    syllabusTopics: List<SyllabusTopicItem> = SeedCatalog.syllabusTopics,
+    isOffline: Boolean = false,
+    offlineDownloadedAtMs: Long = 0L,
+    onDownloadForOffline: () -> Unit = {}
 ) {
     var selectedExam by remember { mutableStateOf("ALL") }
     val progressMap = remember(progressList) { progressList.associateBy { it.topicId } }
     val bookmarkedCount = remember(progressList) { progressList.count { it.bookmarked } }
+    val availableTopics = remember(syllabusTopics) { syllabusTopics.ifEmpty { SeedCatalog.syllabusTopics } }
 
-    val topics = remember(selectedExam) {
-        if (selectedExam == "ALL") SeedCatalog.syllabusTopics
-        else SeedCatalog.syllabusTopics.filter { it.examType == selectedExam }
+    val topics = remember(selectedExam, availableTopics) {
+        if (selectedExam == "ALL") availableTopics
+        else availableTopics.filter { it.examType == selectedExam }
     }
     val completedCount = topics.count { progressMap[it.id]?.completed == true }
     val pct = if (topics.isNotEmpty()) completedCount.toFloat() / topics.size else 0f
+    val syncTimeLabel = remember(offlineDownloadedAtMs) {
+        if (offlineDownloadedAtMs > 0L) {
+            SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(offlineDownloadedAtMs))
+        } else {
+            null
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -131,6 +150,90 @@ fun SyllabusScreen(
                             .height(8.dp)
                             .clip(RoundedCornerShape(50))
                     )
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isOffline) MaterialTheme.colorScheme.tertiaryContainer
+                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("syllabus_offline_cache_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = when {
+                            isOffline -> Icons.Default.CloudOff
+                            syncTimeLabel != null -> Icons.Default.CloudDone
+                            else -> Icons.Default.CloudDownload
+                        },
+                        contentDescription = null,
+                        tint = when {
+                            isOffline -> SaffronPrimary
+                            syncTimeLabel != null -> EmeraldSuccess
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = when {
+                                isOffline -> localized(
+                                    language,
+                                    "Offline Mode • Viewing cached syllabus documents",
+                                    "ઓફલાઇન મોડ • કેશ્ડ અભ્યાસક્રમ દસ્તાવેજો"
+                                )
+                                syncTimeLabel != null -> localized(
+                                    language,
+                                    "Offline Ready (${availableTopics.size} guides)",
+                                    "ઓફલાઇન તૈયાર (${availableTopics.size} માર્ગદર્શિકા)"
+                                )
+                                else -> localized(
+                                    language,
+                                    "Download Syllabus for Offline Study",
+                                    "ઓફલાઇન અભ્યાસ માટે અભ્યાસક્રમ સાચવો"
+                                )
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (syncTimeLabel != null) {
+                                localized(language, "Last cached: $syncTimeLabel", "છેલ્લું કેશ: $syncTimeLabel")
+                            } else {
+                                localized(
+                                    language,
+                                    "Cache all ${availableTopics.size} study guides locally in DataStore.",
+                                    "તમામ ${availableTopics.size} સ્ટડી ગાઇડ ડિવાઇસમાં સાચવો."
+                                )
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onDownloadForOffline,
+                        modifier = Modifier.testTag("syllabus_download_offline_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CloudDownload,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            if (syncTimeLabel != null) localized(language, "Refresh", "રિફ્રેશ")
+                            else localized(language, "Save Offline", "ઓફલાઇન સાચવો")
+                        )
+                    }
                 }
             }
             Spacer(modifier = Modifier.height(10.dp))

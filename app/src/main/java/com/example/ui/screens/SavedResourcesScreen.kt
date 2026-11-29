@@ -20,6 +20,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Quiz
@@ -67,6 +70,9 @@ import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.NavyDeep
 import com.example.ui.theme.NavyPrimary
 import com.example.ui.theme.SaffronPrimary
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SavedResourcesScreen(
@@ -79,17 +85,24 @@ fun SavedResourcesScreen(
     onRemoveSavedQuestion: (bookmarkId: String) -> Unit,
     onUpdateRevisionNote: (bookmarkId: String, note: String) -> Unit,
     onOpenSyllabus: () -> Unit,
-    onOpenTests: () -> Unit
+    onOpenTests: () -> Unit,
+    cachedSyllabusTopics: List<SyllabusTopicItem> = SeedCatalog.syllabusTopics,
+    isOffline: Boolean = false,
+    lastSyncedAtMs: Long = 0L,
+    onDownloadForOffline: () -> Unit = {}
 ) {
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = All, 1 = Study Material, 2 = Questions
     var searchQuery by remember { mutableStateOf("") }
     var noteEditingTarget by remember { mutableStateOf<SavedQuestion?>(null) }
     var noteDraft by remember { mutableStateOf("") }
 
+    val resolvedTopics = remember(cachedSyllabusTopics) {
+        cachedSyllabusTopics.ifEmpty { SeedCatalog.syllabusTopics }
+    }
     val progressMap = remember(syllabusProgress) { syllabusProgress.associateBy { it.topicId } }
-    val bookmarkedTopics = remember(progressMap, searchQuery) {
+    val bookmarkedTopics = remember(progressMap, searchQuery, resolvedTopics) {
         val q = searchQuery.trim().lowercase()
-        SeedCatalog.syllabusTopics.filter { topic ->
+        resolvedTopics.filter { topic ->
             val isBookmarked = progressMap[topic.id]?.bookmarked == true
             val matchesSearch = q.isBlank() ||
                 topic.topicEn.lowercase().contains(q) ||
@@ -97,6 +110,13 @@ fun SavedResourcesScreen(
                 topic.subject.lowercase().contains(q) ||
                 topic.studyTip.lowercase().contains(q)
             isBookmarked && matchesSearch
+        }
+    }
+    val syncTimeLabel = remember(lastSyncedAtMs) {
+        if (lastSyncedAtMs > 0L) {
+            SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(lastSyncedAtMs))
+        } else {
+            null
         }
     }
 
@@ -246,6 +266,81 @@ fun SavedResourcesScreen(
                         TextButton(onClick = onSignInClick) {
                             Text(localized(language, "Sign In", "સાઇન ઇન"))
                         }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isOffline) MaterialTheme.colorScheme.tertiaryContainer
+                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("saved_offline_cache_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = when {
+                            isOffline -> Icons.Default.CloudOff
+                            syncTimeLabel != null -> Icons.Default.CloudDone
+                            else -> Icons.Default.CloudDownload
+                        },
+                        contentDescription = null,
+                        tint = when {
+                            isOffline -> SaffronPrimary
+                            syncTimeLabel != null -> EmeraldSuccess
+                            else -> NavyPrimary
+                        }
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isOffline) {
+                                localized(
+                                    language,
+                                    "Offline Vault • Showing $totalSaved cached resources",
+                                    "ઓફલાઇન વોલ્ટ • $totalSaved કેશ્ડ સંસાધનો"
+                                )
+                            } else {
+                                localized(
+                                    language,
+                                    "Offline Cache • $totalSaved resources ready offline",
+                                    "ઓફલાઇન કેશ • $totalSaved સંસાધનો તૈયાર"
+                                )
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (syncTimeLabel != null) {
+                                localized(language, "Last synced: $syncTimeLabel", "છેલ્લું સિંક: $syncTimeLabel")
+                            } else {
+                                localized(language, "Tap Sync Offline to store locally.", "ડિવાઇસમાં સાચવવા સિંક દબાવો.")
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onDownloadForOffline,
+                        modifier = Modifier.testTag("saved_download_offline_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CloudDownload,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(localized(language, "Sync Offline", "ઓફલાઇન સિંક"))
                     }
                 }
             }

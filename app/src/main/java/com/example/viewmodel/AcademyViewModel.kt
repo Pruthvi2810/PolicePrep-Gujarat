@@ -8,6 +8,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.core.AppLanguage
 import com.example.core.AppPreferences
 import com.example.core.LocalAccountProfile
+import com.example.core.OfflineCacheSnapshot
+import com.example.core.OfflineResourceCache
 import com.example.core.ThemeMode
 import com.example.core.UserPrefsState
 import com.example.data.AcademyRepository
@@ -50,9 +52,12 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -114,8 +119,12 @@ class AcademyViewModel(
     val currentUserDisplayName: String,
     val currentUserPhotoUrl: String = "",
     private val initialLocalAccount: LocalAccountProfile? = null,
-    private val paymentRepository: PaymentRepository = PaymentRepository()
+    private val paymentRepository: PaymentRepository = PaymentRepository(),
+    private val offlineCache: OfflineResourceCache? = null
 ) : ViewModel() {
+
+    private val cacheScope: String = currentUserId?.takeIf { it.isNotBlank() }
+        ?: if (isLocalAccountMode) "local_${initialLocalAccount?.username.orEmpty()}" else "guest"
 
     val isLocalAccountMode: Boolean
         get() = (currentUserId == null || repository == null) && (initialLocalAccount?.isActive == true)
@@ -232,15 +241,85 @@ class AcademyViewModel(
             unwrapFirestoreErrors(repository.observeAiConversations(currentUserId), "AI conversations")
         } else _guestAiHistory.asStateFlow()
 
-    val syllabusProgress: StateFlow<UiState<List<SyllabusProgress>>> =
+    val offlineCacheSnapshot: StateFlow<OfflineCacheSnapshot> =
+        (offlineCache?.observeSnapshot(cacheScope) ?: flowOf(OfflineCacheSnapshot()))
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = OfflineCacheSnapshot()
+            )
+
+    val isDeviceOnline: StateFlow<Boolean> =
+        (offlineCache?.observeIsOnline() ?: flowOf(true))
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = true
+            )
+
+    private val liveSyllabusProgress: StateFlow<UiState<List<SyllabusProgress>>>? =
         if (repository != null && currentUserId != null) {
-            unwrapFirestoreErrors(repository.observeSyllabusProgress(currentUserId), "syllabus progress")
-        } else _guestSyllabusProgress.asStateFlow()
+            unwrapFirestoreErrors(
+                repository.observeSyllabusProgress(currentUserId).onEach { list ->
+                    offlineCache?.cacheSyllabusProgress(cacheScope, list)
+                },
+                "syllabus progress"
+            )
+        } else null
+
+    val syllabusProgress: StateFlow<UiState<List<SyllabusProgress>>> =
+        if (liveSyllabusProgress != null) {
+            combine(liveSyllabusProgress, offlineCacheSnapshot, isDeviceOnline) { live, snapshot, online ->
+                when (live) {
+                    is UiState.Success -> live
+                    is UiState.Error, is UiState.Loading -> {
+                        if (!online || snapshot.hasOfflineContent) {
+                            UiState.Success(snapshot.syllabusProgress)
+                        } else {
+                            live
+                        }
+                    }
+                }
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = UiState.Loading
+            )
+        } else {
+            _guestSyllabusProgress.asStateFlow()
+        }
+
+    private val liveSavedQuestions: StateFlow<UiState<List<SavedQuestion>>>? =
+        if (repository != null && currentUserId != null) {
+            unwrapFirestoreErrors(
+                repository.observeSavedQuestions(currentUserId).onEach { list ->
+                    offlineCache?.cacheSavedQuestions(cacheScope, list)
+                },
+                "saved questions"
+            )
+        } else null
 
     val savedQuestions: StateFlow<UiState<List<SavedQuestion>>> =
-        if (repository != null && currentUserId != null) {
-            unwrapFirestoreErrors(repository.observeSavedQuestions(currentUserId), "saved questions")
-        } else _guestSavedQuestions.asStateFlow()
+        if (liveSavedQuestions != null) {
+            combine(liveSavedQuestions, offlineCacheSnapshot, isDeviceOnline) { live, snapshot, online ->
+                when (live) {
+                    is UiState.Success -> live
+                    is UiState.Error, is UiState.Loading -> {
+                        if (!online || snapshot.hasOfflineContent) {
+                            UiState.Success(snapshot.savedQuestions)
+                        } else {
+                            live
+                        }
+                    }
+                }
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = UiState.Loading
+            )
+        } else {
+            _guestSavedQuestions.asStateFlow()
+        }
 
     val forumThreads: StateFlow<UiState<List<ForumThread>>> =
         if (repository != null && currentUserId != null) {
@@ -474,6 +553,26 @@ class AcademyViewModel(
                     notificationsEnabled = currentPrefs.notificationsEnabled,
                     examAlertsEnabled = currentPrefs.examAlertsEnabled
                 )
+            }
+        }
+        if (offlineCache != null) {
+            viewModelScope.launch {
+                val cached = offlineCache.observeSnapshot(cacheScope).first()
+                if (cached.syllabusTopics.isEmpty()) {
+                    offlineCache.cacheSyllabusDocuments(
+                        userScope = cacheScope,
+                        topics = SeedCatalog.syllabusTopics,
+                        markDownloaded = false
+                    )
+                }
+                if (repository == null || currentUserId == null) {
+                    if (cached.syllabusProgress.isNotEmpty()) {
+                        _guestSyllabusProgress.value = UiState.Success(cached.syllabusProgress)
+                    }
+                    if (cached.savedQuestions.isNotEmpty()) {
+                        _guestSavedQuestions.value = UiState.Success(cached.savedQuestions)
+                    }
+                }
             }
         }
         viewModelScope.launch {
@@ -1064,7 +1163,28 @@ class AcademyViewModel(
         }
     }
 
-    // --- SYLLABUS ---
+    // --- SYLLABUS & OFFLINE CACHE ---
+    fun downloadSyllabusAndResourcesForOffline() {
+        val topics = SeedCatalog.syllabusTopics
+        val currentProgress = (syllabusProgress.value as? UiState.Success)?.data.orEmpty()
+        val currentSaved = (savedQuestions.value as? UiState.Success)?.data.orEmpty()
+        val cache = offlineCache
+        if (cache == null) {
+            _actionBanner.value = "Offline cache is unavailable on this session."
+            return
+        }
+        viewModelScope.launch {
+            cache.cacheAllOfflineResources(
+                userScope = cacheScope,
+                topics = topics,
+                progress = currentProgress,
+                questions = currentSaved
+            )
+            val totalSaved = currentSaved.size + currentProgress.count { it.bookmarked }
+            _actionBanner.value = "Downloaded ${topics.size} syllabus guides & $totalSaved saved resources for offline viewing."
+        }
+    }
+
     fun toggleSyllabusTopic(topicId: String, examId: String, subjectId: String, completed: Boolean, bookmarked: Boolean) {
         if (repository == null || currentUserId == null) {
             val list = (_guestSyllabusProgress.value as? UiState.Success)?.data.orEmpty().toMutableList()
@@ -1081,9 +1201,27 @@ class AcademyViewModel(
                 )
             )
             _guestSyllabusProgress.value = UiState.Success(list)
+            viewModelScope.launch {
+                offlineCache?.cacheSyllabusProgress(cacheScope, list)
+            }
             return
         }
+        val optimisticList = (syllabusProgress.value as? UiState.Success)?.data.orEmpty().toMutableList().apply {
+            removeAll { it.topicId == topicId }
+            add(
+                SyllabusProgress(
+                    id = topicId,
+                    userId = currentUserId,
+                    topicId = topicId,
+                    examId = examId,
+                    subjectId = subjectId,
+                    completed = completed,
+                    bookmarked = bookmarked
+                )
+            )
+        }
         viewModelScope.launch {
+            offlineCache?.cacheSyllabusProgress(cacheScope, optimisticList)
             repository.toggleSyllabusTopic(topicId, examId, subjectId, completed, bookmarked)
         }
     }
@@ -1129,10 +1267,39 @@ class AcademyViewModel(
                 _actionBanner.value = "Saved locally for revision. Sign in to sync across devices."
             }
             _guestSavedQuestions.value = UiState.Success(list)
+            viewModelScope.launch {
+                offlineCache?.cacheSavedQuestions(cacheScope, list)
+            }
             return
         }
 
+        val optimisticSaved = currentSaved.toMutableList().apply {
+            if (alreadySaved) {
+                removeAll { it.id == bookmarkId || (it.testId == resolvedTestId && it.questionId == question.id) }
+            } else {
+                add(
+                    0,
+                    SavedQuestion(
+                        id = bookmarkId,
+                        userId = currentUserId,
+                        questionId = question.id,
+                        testId = resolvedTestId,
+                        testTitle = testTitle.ifBlank { "Mock Test" },
+                        subject = question.subject,
+                        topic = question.topic,
+                        questionEn = question.questionEn,
+                        questionGu = question.questionGu,
+                        optionsEn = question.optionsEn,
+                        optionsGu = question.optionsGu,
+                        correctIndices = question.correctIndices,
+                        explanationEn = question.explanationEn,
+                        explanationGu = question.explanationGu
+                    )
+                )
+            }
+        }
         viewModelScope.launch {
+            offlineCache?.cacheSavedQuestions(cacheScope, optimisticSaved)
             val res = if (alreadySaved) {
                 repository.removeQuestionBookmark(bookmarkId)
             } else {
@@ -1148,12 +1315,17 @@ class AcademyViewModel(
 
     fun removeSavedQuestion(bookmarkId: String) {
         if (repository == null || currentUserId == null) {
-            val list = (_guestSavedQuestions.value as? UiState.Success)?.data.orEmpty()
-            _guestSavedQuestions.value = UiState.Success(list.filterNot { it.id == bookmarkId })
+            val list = (_guestSavedQuestions.value as? UiState.Success)?.data.orEmpty().filterNot { it.id == bookmarkId }
+            _guestSavedQuestions.value = UiState.Success(list)
+            viewModelScope.launch {
+                offlineCache?.cacheSavedQuestions(cacheScope, list)
+            }
             _actionBanner.value = "Bookmark removed."
             return
         }
+        val optimistic = (savedQuestions.value as? UiState.Success)?.data.orEmpty().filterNot { it.id == bookmarkId }
         viewModelScope.launch {
+            offlineCache?.cacheSavedQuestions(cacheScope, optimistic)
             val res = repository.removeQuestionBookmark(bookmarkId)
             if (res.isFailure) {
                 _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to remove bookmark."
@@ -1166,13 +1338,18 @@ class AcademyViewModel(
     fun updateSavedQuestionNote(bookmarkId: String, note: String) {
         if (repository == null || currentUserId == null) {
             val list = (_guestSavedQuestions.value as? UiState.Success)?.data.orEmpty()
-            _guestSavedQuestions.value = UiState.Success(
-                list.map { if (it.id == bookmarkId) it.copy(revisionNote = note.trim().take(500)) else it }
-            )
+                .map { if (it.id == bookmarkId) it.copy(revisionNote = note.trim().take(500)) else it }
+            _guestSavedQuestions.value = UiState.Success(list)
+            viewModelScope.launch {
+                offlineCache?.cacheSavedQuestions(cacheScope, list)
+            }
             _actionBanner.value = "Revision note updated."
             return
         }
+        val optimistic = (savedQuestions.value as? UiState.Success)?.data.orEmpty()
+            .map { if (it.id == bookmarkId) it.copy(revisionNote = note.trim().take(500)) else it }
         viewModelScope.launch {
+            offlineCache?.cacheSavedQuestions(cacheScope, optimistic)
             val res = repository.updateQuestionRevisionNote(bookmarkId, note)
             _actionBanner.value = if (res.isSuccess) {
                 "Revision note saved to Firestore."

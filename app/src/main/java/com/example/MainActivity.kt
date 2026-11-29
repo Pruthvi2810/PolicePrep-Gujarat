@@ -75,6 +75,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.core.AppCopy
 import com.example.core.AppPreferences
+import com.example.core.OfflineResourceCache
 import com.example.core.UserPrefsState
 import com.example.core.configureAppCheck
 import com.example.data.AcademyRepository
@@ -319,7 +320,8 @@ fun AppNavigation(
                                 currentUserId = null,
                                 currentUserEmail = "",
                                 currentUserDisplayName = "Guest Cadet",
-                                initialLocalAccount = null
+                                initialLocalAccount = null,
+                                offlineCache = OfflineResourceCache(app)
                             )
                         }
                     }
@@ -367,7 +369,8 @@ fun AppNavigation(
                                 currentUserEmail = user.email.orEmpty(),
                                 currentUserDisplayName = user.displayName.orEmpty(),
                                 currentUserPhotoUrl = user.photoUrl?.toString().orEmpty(),
-                                initialLocalAccount = prefsState.localAccount
+                                initialLocalAccount = prefsState.localAccount,
+                                offlineCache = OfflineResourceCache(app)
                             )
                         }
                     }
@@ -448,6 +451,8 @@ private fun AuthenticatedAcademyShell(
     val isSavingProfile by viewModel.isSavingProfile.collectAsStateWithLifecycle()
     val paymentOrdersState by viewModel.paymentOrders.collectAsStateWithLifecycle()
     val checkoutState by viewModel.checkoutState.collectAsStateWithLifecycle()
+    val offlineSnapshot by viewModel.offlineCacheSnapshot.collectAsStateWithLifecycle()
+    val isOnline by viewModel.isDeviceOnline.collectAsStateWithLifecycle()
     val hostContext = LocalContext.current
     val hostActivity = hostContext as? Activity
     var notificationPromptedThisSession by remember { mutableStateOf(false) }
@@ -872,7 +877,11 @@ private fun AuthenticatedAcademyShell(
                             language = lang,
                             progressList = syllabusProgress,
                             onToggleTopic = viewModel::toggleSyllabusTopic,
-                            onOpenSavedResources = { secondaryRoute = SecondaryRoute.SAVED }
+                            onOpenSavedResources = { secondaryRoute = SecondaryRoute.SAVED },
+                            syllabusTopics = offlineSnapshot.syllabusTopics.ifEmpty { SeedCatalog.syllabusTopics },
+                            isOffline = !isOnline,
+                            offlineDownloadedAtMs = offlineSnapshot.syllabusDownloadedAtMs,
+                            onDownloadForOffline = viewModel::downloadSyllabusAndResourcesForOffline
                         )
                         SecondaryRoute.RECRUITMENTS -> RecruitmentsScreen(
                             language = lang,
@@ -920,7 +929,11 @@ private fun AuthenticatedAcademyShell(
                             onOpenTests = {
                                 secondaryRoute = SecondaryRoute.NONE
                                 currentTab = TopDestination.TESTS
-                            }
+                            },
+                            cachedSyllabusTopics = offlineSnapshot.syllabusTopics.ifEmpty { SeedCatalog.syllabusTopics },
+                            isOffline = !isOnline,
+                            lastSyncedAtMs = offlineSnapshot.lastSyncedAtMs,
+                            onDownloadForOffline = viewModel::downloadSyllabusAndResourcesForOffline
                         )
                         SecondaryRoute.PROFILE -> UserProfileScreen(
                             prefs = prefs,
