@@ -53,9 +53,17 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.runtime.LaunchedEffect
 import com.example.core.AppLanguage
 import com.example.core.localized
 import com.example.model.AcademyNotification
+import com.example.model.AdminDirectMessage
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.KhakiGold
@@ -73,12 +81,26 @@ fun NotificationsScreen(
     notificationsState: UiState<List<AcademyNotification>>,
     lastSeenNotificationMs: Long,
     isGuestMode: Boolean,
+    directMessages: List<AdminDirectMessage> = emptyList(),
+    onSendDirectReply: (String) -> Unit = {},
+    onMarkDirectMessagesRead: () -> Unit = {},
     onSignInClick: () -> Unit,
     onMarkAllSeen: (Long) -> Unit,
     onNavigateRoute: (String) -> Unit
 ) {
     var selectedCategory by remember { mutableStateOf("ALL") }
+    var showDirectChat by remember { mutableStateOf(false) }
+    var directReplyInput by remember { mutableStateOf("") }
     val allNotifications = (notificationsState as? UiState.Success)?.data.orEmpty()
+    val unreadDirectCount = remember(directMessages) {
+        directMessages.count { it.senderRole == "admin" && !it.readByUser }
+    }
+
+    LaunchedEffect(showDirectChat, directMessages.size) {
+        if (showDirectChat && !isGuestMode && unreadDirectCount > 0) {
+            onMarkDirectMessagesRead()
+        }
+    }
 
     val latestMs = remember(allNotifications) {
         allNotifications.maxOfOrNull { it.createdAt?.toDate()?.time ?: 0L } ?: System.currentTimeMillis()
@@ -233,25 +255,136 @@ fun NotificationsScreen(
         }
 
         item {
-            val categories = listOf(
-                "ALL" to localized(language, "All", "બધા"),
-                "announcement" to localized(language, "Announcements", "જાહેરાતો"),
-                "mock_test" to localized(language, "Mock Tests", "મોક ટેસ્ટ"),
-                "recruitment" to localized(language, "Recruitments", "ભરતી"),
-                "exam_result" to localized(language, "Results", "પરિણામ"),
-                "subscription" to localized(language, "Plans", "પ્લાન")
-            )
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(categories) { (code, label) ->
-                    FilterChip(
-                        selected = selectedCategory == code,
-                        onClick = { selectedCategory = code },
-                        label = { Text(label) },
-                        modifier = Modifier.testTag("notif_filter_$code")
-                    )
-                }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !showDirectChat,
+                    onClick = { showDirectChat = false },
+                    label = { Text(localized(language, "Broadcasts (${allNotifications.size})", "જાહેરાતો (${allNotifications.size})")) },
+                    modifier = Modifier.testTag("notif_tab_broadcasts")
+                )
+                FilterChip(
+                    selected = showDirectChat,
+                    onClick = { showDirectChat = true },
+                    leadingIcon = { Icon(Icons.Default.Chat, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = {
+                        val badge = if (unreadDirectCount > 0) " ($unreadDirectCount new)" else ""
+                        Text(localized(language, "Admin Direct Chat$badge", "એડમિન ચેટ$badge"))
+                    },
+                    modifier = Modifier.testTag("notif_tab_direct_chat")
+                )
             }
         }
+
+        if (showDirectChat) {
+            if (isGuestMode) {
+                item {
+                    Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Sign in with Google to chat directly with Academy Admins.", style = MaterialTheme.typography.bodyMedium)
+                            Button(onClick = onSignInClick, modifier = Modifier.heightIn(min = 48.dp)) {
+                                Text("Sign In with Google")
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (directMessages.isEmpty()) {
+                    item {
+                        Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "No direct messages with Academy Admin yet. Send a message below for support or test access requests.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(16.dp)
+                            )
+                        }
+                    }
+                } else {
+                    items(directMessages, key = { it.id }) { msg ->
+                        val isAdminSender = msg.senderRole == "admin"
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = if (isAdminSender) Arrangement.Start else Arrangement.End
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isAdminSender) {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                } else {
+                                    SaffronPrimary.copy(alpha = 0.16f)
+                                },
+                                modifier = Modifier.fillMaxWidth(0.86f)
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = if (isAdminSender) "${msg.senderName} (Admin)" else "You",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isAdminSender) NavyPrimary else SaffronPrimary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(msg.text, style = MaterialTheme.typography.bodyMedium)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = directReplyInput,
+                                onValueChange = { if (it.length <= 1000) directReplyInput = it },
+                                label = { Text("Message Academy Admin...") },
+                                minLines = 2,
+                                maxLines = 4,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("student_direct_reply_input")
+                            )
+                            Button(
+                                onClick = {
+                                    if (directReplyInput.isNotBlank()) {
+                                        onSendDirectReply(directReplyInput)
+                                        directReplyInput = ""
+                                    }
+                                },
+                                enabled = directReplyInput.isNotBlank(),
+                                colors = ButtonDefaults.buttonColors(containerColor = SaffronPrimary, contentColor = Color.White),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("student_send_direct_reply_button")
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Send Message to Admin")
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            item {
+                val categories = listOf(
+                    "ALL" to localized(language, "All", "બધા"),
+                    "announcement" to localized(language, "Announcements", "જાહેરાતો"),
+                    "mock_test" to localized(language, "Mock Tests", "મોક ટેસ્ટ"),
+                    "recruitment" to localized(language, "Recruitments", "ભરતી"),
+                    "exam_result" to localized(language, "Results", "પરિણામ"),
+                    "subscription" to localized(language, "Plans", "પ્લાન")
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(categories) { (code, label) ->
+                        FilterChip(
+                            selected = selectedCategory == code,
+                            onClick = { selectedCategory = code },
+                            label = { Text(label) },
+                            modifier = Modifier.testTag("notif_filter_$code")
+                        )
+                    }
+                }
+            }
 
         when (notificationsState) {
             UiState.Loading -> {
@@ -339,6 +472,7 @@ fun NotificationsScreen(
                     }
                 }
             }
+        }
         }
     }
 }

@@ -68,7 +68,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import coil.compose.AsyncImage
 import com.example.core.AppLanguage
+import com.example.core.MediaAttachmentUtils
 import com.example.core.localized
 import com.example.data.SeedCatalog
 import com.example.model.ExamQuestion
@@ -90,6 +100,8 @@ fun TestCategoriesScreen(
     isPremiumUser: Boolean,
     remoteTests: List<ExamTestRecord>,
     savedQuestionsCount: Int = 0,
+    unlockedTestIds: Set<String> = emptySet(),
+    canAccessPaidTests: (ExamTestRecord) -> Boolean = { isPremiumUser || it.id in unlockedTestIds },
     onStartTest: (ExamTestBundle) -> Unit,
     onUpgradeClick: () -> Unit,
     onOpenSavedResources: () -> Unit = {}
@@ -97,8 +109,8 @@ fun TestCategoriesScreen(
     var selectedCategory by remember { mutableStateOf<String?>("ALL") }
     var instructionBundle by remember { mutableStateOf<ExamTestBundle?>(null) }
 
-    val mergedBundles = remember(remoteTests) {
-        val seedIds = SeedCatalog.demoTests.map { it.meta.id }.toSet()
+    val seedIds = remember { SeedCatalog.demoTests.map { it.meta.id }.toSet() }
+    val mergedBundles = remember(remoteTests, seedIds) {
         val extraFromAdmin = remoteTests
             .filter { it.id !in seedIds }
             .map { rec ->
@@ -178,7 +190,14 @@ fun TestCategoriesScreen(
         }
 
         items(filtered, key = { it.meta.id }) { bundle ->
-            val locked = bundle.meta.premium && !isPremiumUser
+            val unlocked = canAccessPaidTests(bundle.meta)
+            val locked = bundle.meta.premium && !unlocked
+            val adminGrantedOnly = bundle.meta.premium && unlocked && !isPremiumUser
+            val qCount = if (bundle.meta.id in seedIds) {
+                bundle.questions.size
+            } else {
+                bundle.meta.questionCount.toInt().coerceAtLeast(1)
+            }
             Card(
                 shape = RoundedCornerShape(18.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -215,13 +234,21 @@ fun TestCategoriesScreen(
                             }
                         }
                         Surface(
-                            color = if (bundle.meta.premium) SaffronPrimary.copy(alpha = 0.16f) else EmeraldSuccess.copy(alpha = 0.16f),
+                            color = when {
+                                adminGrantedOnly -> EmeraldSuccess.copy(alpha = 0.16f)
+                                bundle.meta.premium -> SaffronPrimary.copy(alpha = 0.16f)
+                                else -> EmeraldSuccess.copy(alpha = 0.16f)
+                            },
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = if (bundle.meta.premium) "PREMIUM" else "FREE DEMO",
+                                text = when {
+                                    adminGrantedOnly -> "ADMIN UNLOCKED"
+                                    bundle.meta.premium -> "PREMIUM"
+                                    else -> "FREE DEMO"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (bundle.meta.premium) SaffronPrimary else EmeraldSuccess,
+                                color = if (bundle.meta.premium && !adminGrantedOnly) SaffronPrimary else EmeraldSuccess,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
@@ -235,8 +262,9 @@ fun TestCategoriesScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(4.dp))
+                    val topicPart = if (bundle.meta.topic.isNotBlank()) " (${bundle.meta.topic})" else ""
                     Text(
-                        text = "${bundle.meta.subject} • ${bundle.questions.size} Qs • ${bundle.meta.durationMinutes} min • -${bundle.meta.negativeMarking} neg",
+                        text = "${bundle.meta.subject}$topicPart • $qCount Qs • ${bundle.meta.durationMinutes} min • -${bundle.meta.negativeMarking} neg",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -267,6 +295,11 @@ fun TestCategoriesScreen(
     }
 
     instructionBundle?.let { bundle ->
+        val dialogQCount = if (bundle.meta.id in seedIds) {
+            bundle.questions.size
+        } else {
+            bundle.meta.questionCount.toInt().coerceAtLeast(1)
+        }
         AlertDialog(
             onDismissRequest = { instructionBundle = null },
             title = {
@@ -279,7 +312,7 @@ fun TestCategoriesScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(bundle.meta.title, fontWeight = FontWeight.Bold)
                     Text("• Duration: ${bundle.meta.durationMinutes} minutes (Auto-submits on timeout)")
-                    Text("• Total Marks: ${bundle.meta.totalMarks.toInt()} | Questions: ${bundle.questions.size}")
+                    Text("• Total Marks: ${bundle.meta.totalMarks.toInt()} | Questions: $dialogQCount")
                     Text("• Negative Marking: -${bundle.meta.negativeMarking} per incorrect answer")
                     Text("• You can switch between English and Gujarati anytime during the test.")
                     Text("• Tap 'Mark for Review' to revisit tricky questions before submitting.")
@@ -530,11 +563,26 @@ fun LiveExamScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = if (examLang == AppLanguage.GU) question.questionGu else question.questionEn,
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(18.dp)
-                )
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (question.questionImageData.isNotBlank()) {
+                        ExamAttachmentImage(
+                            imageData = question.questionImageData,
+                            contentDescription = "Question illustration",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 220.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .testTag("live_exam_question_image")
+                        )
+                    }
+                    Text(
+                        text = if (examLang == AppLanguage.GU && question.questionGu.isNotBlank()) question.questionGu else question.questionEn,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                }
             }
 
             val opts = if (examLang == AppLanguage.GU) question.optionsGu else question.optionsEn
@@ -759,12 +807,14 @@ fun TestResultScreen(
     language: AppLanguage,
     candidateName: String = "Cadet",
     isGuestMode: Boolean = false,
+    canViewSolutionMedia: Boolean = true,
     savedQuestionIds: Set<String> = emptySet(),
     onToggleBookmarkQuestion: (ExamQuestion) -> Unit = {},
     onSignInClick: () -> Unit = {},
     onDone: () -> Unit
 ) {
     BackHandler { onDone() }
+    val context = LocalContext.current
 
     val totalMarks = summary.attempt.totalMarks.coerceAtLeast(1.0)
     val scorePercent = ((summary.attempt.obtainedMarks / totalMarks) * 100.0).coerceIn(0.0, 100.0)
@@ -1092,17 +1142,104 @@ fun TestResultScreen(
                             }
                         }
                     }
+                    if (q.questionImageData.isNotBlank()) {
+                        ExamAttachmentImage(
+                            imageData = q.questionImageData,
+                            contentDescription = "Question image",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 180.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                        )
+                    }
                     Text(
-                        text = if (language == AppLanguage.GU) q.questionGu else q.questionEn,
+                        text = if (language == AppLanguage.GU && q.questionGu.isNotBlank()) q.questionGu else q.questionEn,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text("Correct Answer: $correctLabels", color = EmeraldSuccess, style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        text = if (language == AppLanguage.GU) q.explanationGu else q.explanationEn,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    val explanationText = if (language == AppLanguage.GU && q.explanationGu.isNotBlank()) {
+                        q.explanationGu
+                    } else {
+                        q.explanationEn
+                    }
+                    if (explanationText.isNotBlank()) {
+                        Text(
+                            text = explanationText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    val hasSolutionMedia = q.solutionImageData.isNotBlank() ||
+                        q.solutionPdfUrl.isNotBlank() ||
+                        q.solutionLinkUrl.isNotBlank()
+                    if (hasSolutionMedia) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        if (canViewSolutionMedia) {
+                            if (q.solutionImageData.isNotBlank()) {
+                                ExamAttachmentImage(
+                                    imageData = q.solutionImageData,
+                                    contentDescription = "Solution diagram",
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 220.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .testTag("result_solution_image_${q.id}")
+                                )
+                            }
+                            if (q.solutionPdfUrl.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        MediaAttachmentUtils.openPdfAttachment(
+                                            context = context,
+                                            pdfDataOrUrl = q.solutionPdfUrl,
+                                            fileName = q.solutionPdfName
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("result_solution_pdf_${q.id}")
+                                ) {
+                                    Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = SaffronPrimary, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Open Solution PDF (${q.solutionPdfName.ifBlank { "Notes.pdf" }})")
+                                }
+                            }
+                            if (q.solutionLinkUrl.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = { MediaAttachmentUtils.openExternalHttpsLink(context, q.solutionLinkUrl) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("result_solution_link_${q.id}")
+                                ) {
+                                    Icon(Icons.Default.OpenInNew, contentDescription = null, tint = EmeraldSuccess, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Open Reference Link")
+                                }
+                            }
+                        } else {
+                            Surface(
+                                color = SaffronPrimary.copy(alpha = 0.12f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.Description, contentDescription = null, tint = SaffronPrimary, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Upgrade to a pack with Solution PDFs & Media to view attached photo, PDF, or study link.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1114,6 +1251,33 @@ fun TestResultScreen(
             ) {
                 Text(localized(language, "Back to Tests & Leaderboard", "પાછા જાઓ"))
             }
+        }
+    }
+}
+
+@Composable
+private fun ExamAttachmentImage(
+    imageData: String,
+    contentDescription: String,
+    modifier: Modifier = Modifier
+) {
+    val trimmed = imageData.trim()
+    if (trimmed.startsWith("https://", ignoreCase = true)) {
+        AsyncImage(
+            model = trimmed,
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Fit,
+            modifier = modifier
+        )
+    } else {
+        val bitmap = remember(trimmed) { MediaAttachmentUtils.decodeImageDataUri(trimmed) }
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Fit,
+                modifier = modifier
+            )
         }
     }
 }

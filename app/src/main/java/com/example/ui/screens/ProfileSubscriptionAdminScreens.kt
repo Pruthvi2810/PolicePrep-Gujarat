@@ -9,21 +9,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Forum
@@ -33,6 +31,7 @@ import androidx.compose.material.icons.filled.Payment
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.QuestionAnswer
 import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
@@ -41,16 +40,12 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,10 +59,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.core.AppLanguage
 import com.example.core.localized
+import com.example.data.PlayBillingCatalogState
 import com.example.data.SeedCatalog
-import com.example.model.AcademyNotification
-import com.example.model.AuditLog
-import com.example.model.ModerationReport
 import com.example.model.PaymentOrder
 import com.example.model.SubscriptionPlan
 import com.example.ui.theme.EmeraldSuccess
@@ -75,8 +68,6 @@ import com.example.ui.theme.KhakiGold
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SaffronPrimary
 import com.example.viewmodel.CheckoutUiState
-import java.text.SimpleDateFormat
-import java.util.Locale
 
 @Composable
 fun MoreHubScreen(
@@ -199,16 +190,24 @@ private fun HubMenuTile(
 fun SubscriptionPlansScreen(
     language: AppLanguage,
     currentTier: String,
+    plans: List<SubscriptionPlan> = SeedCatalog.subscriptionPlans,
     isAuthenticated: Boolean,
     isGatewayConfigured: Boolean,
+    isBackendConfigured: Boolean,
+    playCatalogState: PlayBillingCatalogState,
     checkoutState: CheckoutUiState,
     paymentOrders: List<PaymentOrder>,
-    onStartCheckout: (SubscriptionPlan) -> Unit,
+    onStartPlayCheckout: (SubscriptionPlan) -> Unit,
+    onStartRazorpayCheckout: (SubscriptionPlan) -> Unit,
+    onRestorePlayPurchases: () -> Unit,
     onSignInRequired: () -> Unit,
     onDismissCheckoutState: () -> Unit
 ) {
     val isCheckoutBusy = checkoutState is CheckoutUiState.CreatingOrder ||
         checkoutState is CheckoutUiState.VerifyingPayment
+    val isPlayReady = playCatalogState.isServiceConnected &&
+        playCatalogState.productsById.isNotEmpty() &&
+        isBackendConfigured
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -234,7 +233,7 @@ fun SubscriptionPlansScreen(
                 colors = CardDefaults.cardColors(
                     containerColor = when {
                         !isAuthenticated -> MaterialTheme.colorScheme.surfaceVariant
-                        isGatewayConfigured -> EmeraldSuccess.copy(alpha = 0.10f)
+                        isPlayReady -> EmeraldSuccess.copy(alpha = 0.10f)
                         else -> KhakiGold.copy(alpha = 0.14f)
                     }
                 ),
@@ -244,18 +243,18 @@ fun SubscriptionPlansScreen(
             ) {
                 Row(
                     modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.Top
                 ) {
                     Icon(
                         imageVector = when {
                             !isAuthenticated -> Icons.Default.Person
-                            isGatewayConfigured -> Icons.Default.VerifiedUser
+                            isPlayReady -> Icons.Default.VerifiedUser
                             else -> Icons.Default.Payment
                         },
                         contentDescription = "Payment gateway status",
                         tint = when {
                             !isAuthenticated -> SaffronPrimary
-                            isGatewayConfigured -> EmeraldSuccess
+                            isPlayReady -> EmeraldSuccess
                             else -> KhakiGold
                         },
                         modifier = Modifier.size(24.dp)
@@ -264,32 +263,60 @@ fun SubscriptionPlansScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = when {
-                                !isAuthenticated -> "Google Sign-In Required for Payments"
-                                isGatewayConfigured -> "Razorpay Gateway Ready"
-                                else -> "Payment Gateway Setup Required"
+                                !isAuthenticated -> "Google Sign-In Required for Subscriptions"
+                                isPlayReady -> "Google Play Billing & Server Verification Ready"
+                                !isBackendConfigured -> "Play Billing + Backend Setup Needed"
+                                else -> "Google Play Console Setup Pending"
                             },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
-                        Spacer(modifier = Modifier.height(2.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = when {
-                                !isAuthenticated -> "Sign in with Google so your verified subscription syncs safely across devices."
-                                isGatewayConfigured -> "Server-verified UPI, Cards, NetBanking & Wallets via Razorpay."
-                                else -> "Add RAZORPAY_KEY_ID and HTTPS PAYMENT_BACKEND_URL in AI Studio Secrets and deploy Cloud Functions to process payments."
+                                !isAuthenticated ->
+                                    "Sign in with Google so your verified Pro subscription syncs securely across devices."
+                                else -> buildString {
+                                    append("Play Billing: ")
+                                    append(playCatalogState.statusMessage)
+                                    append("\nServer Verification: ")
+                                    append(
+                                        if (isBackendConfigured) {
+                                            "Connected (Cloud Functions active)."
+                                        } else {
+                                            "Deploy functions/ (verifyPlaySubscription) and set HTTPS PAYMENT_BACKEND_URL in Secrets."
+                                        }
+                                    )
+                                }
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Spacer(modifier = Modifier.height(10.dp))
                         if (!isAuthenticated) {
-                            Spacer(modifier = Modifier.height(8.dp))
                             OutlinedButton(
                                 onClick = onSignInRequired,
                                 modifier = Modifier
-                                    .height(48.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("subscription_sign_in_button")
                             ) {
                                 Text("Sign In with Google")
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onRestorePlayPurchases,
+                                enabled = !isCheckoutBusy,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("restore_play_purchases_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Restore Play purchases",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Restore Play Purchases")
                             }
                         }
                     }
@@ -297,8 +324,13 @@ fun SubscriptionPlansScreen(
             }
         }
 
-        items(SeedCatalog.subscriptionPlans, key = { it.id }) { plan ->
+        items(plans, key = { it.id }) { plan ->
             val isCurrent = currentTier == plan.id
+            val displayPrice = if (plan.priceInr == 0) {
+                "₹0"
+            } else {
+                playCatalogState.formattedPricesByPlanId[plan.id] ?: "₹${plan.priceInr}"
+            }
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -309,12 +341,13 @@ fun SubscriptionPlansScreen(
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = if (language == AppLanguage.GU) plan.nameGu else plan.nameEn,
-                            style = MaterialTheme.typography.titleLarge
+                            style = MaterialTheme.typography.titleLarge,
+                            modifier = Modifier.weight(1f)
                         )
                         plan.badge?.let { badge ->
                             Surface(color = SaffronPrimary.copy(alpha = 0.16f), shape = RoundedCornerShape(8.dp)) {
@@ -322,6 +355,8 @@ fun SubscriptionPlansScreen(
                                     text = badge,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = SaffronPrimary,
+                                    maxLines = 1,
+                                    softWrap = false,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
@@ -329,13 +364,21 @@ fun SubscriptionPlansScreen(
                     }
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text(
-                            text = if (plan.priceInr == 0) "₹0" else "₹${plan.priceInr}",
+                            text = displayPrice,
                             style = MaterialTheme.typography.headlineMedium,
                             fontFamily = MonoFontFamily,
                             color = MaterialTheme.colorScheme.primary
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("/ ${plan.durationLabel}", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    if (plan.playProductId.isNotBlank()) {
+                        Text(
+                            text = "Play Store ID: ${plan.playProductId}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = MonoFontFamily,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                     plan.features.forEach { feat ->
                         Text("✓ $feat", style = MaterialTheme.typography.bodyMedium)
@@ -346,7 +389,7 @@ fun SubscriptionPlansScreen(
                                 if (!isAuthenticated) {
                                     onSignInRequired()
                                 } else {
-                                    onStartCheckout(plan)
+                                    onStartPlayCheckout(plan)
                                 }
                             }
                         },
@@ -354,17 +397,30 @@ fun SubscriptionPlansScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = SaffronPrimary, contentColor = Color.White),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(48.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("select_plan_${plan.id}_button")
                     ) {
                         Text(
                             when {
                                 isCurrent -> "Current Plan"
                                 plan.priceInr == 0 -> "Included Free"
-                                !isAuthenticated -> "Sign In to Upgrade"
-                                else -> "Pay ₹${plan.priceInr} with Razorpay"
+                                !isAuthenticated -> "Sign In to Subscribe"
+                                else -> "Subscribe via Google Play ($displayPrice)"
                             }
                         )
+                    }
+
+                    if (isGatewayConfigured && isAuthenticated && !isCurrent && plan.priceInr > 0) {
+                        OutlinedButton(
+                            onClick = { onStartRazorpayCheckout(plan) },
+                            enabled = !isCheckoutBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("razorpay_plan_${plan.id}_button")
+                        ) {
+                            Text("Pay ₹${plan.priceInr} with Razorpay (Direct Build)")
+                        }
                     }
                 }
             }
@@ -397,7 +453,7 @@ fun SubscriptionPlansScreen(
                 ) {
                     Text(
                         text = if (isAuthenticated) {
-                            "No Razorpay orders recorded yet."
+                            "No Google Play or Razorpay receipts recorded yet."
                         } else {
                             "Sign in with Google to view your verified payment receipts."
                         },
@@ -414,6 +470,7 @@ fun SubscriptionPlansScreen(
                     "failed" -> MaterialTheme.colorScheme.error
                     else -> SaffronPrimary
                 }
+                val providerLabel = if (order.provider == "google_play") "GOOGLE PLAY" else "RAZORPAY"
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -433,18 +490,36 @@ fun SubscriptionPlansScreen(
                             Text(
                                 text = order.planTitle.ifBlank { order.planId.uppercase() },
                                 style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
                             )
-                            Surface(
-                                color = statusColor.copy(alpha = 0.14f),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Text(
-                                    text = order.status.replace("_", " ").uppercase(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = statusColor,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Surface(
+                                    color = SaffronPrimary.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        text = providerLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = SaffronPrimary,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                                Surface(
+                                    color = statusColor.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        text = order.status.replace("_", " ").uppercase(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = statusColor,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
                         }
                         Text(
@@ -455,7 +530,11 @@ fun SubscriptionPlansScreen(
                         )
                         if (order.razorpayOrderId.isNotBlank()) {
                             Text(
-                                text = "Order ID: ${order.razorpayOrderId}",
+                                text = if (order.provider == "google_play") {
+                                    "Play Order ID: ${order.razorpayOrderId}"
+                                } else {
+                                    "Order ID: ${order.razorpayOrderId}"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = MonoFontFamily,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -463,7 +542,11 @@ fun SubscriptionPlansScreen(
                         }
                         if (order.razorpayPaymentId.isNotBlank()) {
                             Text(
-                                text = "Payment ID: ${order.razorpayPaymentId}",
+                                text = if (order.provider == "google_play") {
+                                    "Verification Ref: ${order.razorpayPaymentId}"
+                                } else {
+                                    "Payment ID: ${order.razorpayPaymentId}"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = MonoFontFamily,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -479,7 +562,7 @@ fun SubscriptionPlansScreen(
         is CheckoutUiState.CreatingOrder -> {
             AlertDialog(
                 onDismissRequest = {},
-                title = { Text("Preparing Razorpay Checkout") },
+                title = { Text("Preparing Checkout") },
                 text = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(modifier = Modifier.size(24.dp))
@@ -494,12 +577,12 @@ fun SubscriptionPlansScreen(
         CheckoutUiState.VerifyingPayment -> {
             AlertDialog(
                 onDismissRequest = {},
-                title = { Text("Verifying Payment") },
+                title = { Text("Verifying Purchase") },
                 text = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(modifier = Modifier.size(24.dp))
                         Spacer(modifier = Modifier.width(12.dp))
-                        Text("Verifying Razorpay signature with server before activating Pro...")
+                        Text("Verifying purchase with backend server before activating Pro...")
                     }
                 },
                 confirmButton = {}
@@ -519,13 +602,15 @@ fun SubscriptionPlansScreen(
                 title = { Text("Subscription Activated") },
                 text = {
                     Text(
-                        "${state.planTitle} is now active on your Cadet profile.\n\nPayment ID: ${state.paymentId}"
+                        "${state.planTitle} is now active on your Cadet profile.\n\nReference ID: ${state.paymentId}"
                     )
                 },
                 confirmButton = {
                     Button(
                         onClick = onDismissCheckoutState,
-                        modifier = Modifier.testTag("checkout_success_done_button")
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("checkout_success_done_button")
                     ) {
                         Text("Done")
                     }
@@ -548,7 +633,9 @@ fun SubscriptionPlansScreen(
                 confirmButton = {
                     Button(
                         onClick = onDismissCheckoutState,
-                        modifier = Modifier.testTag("checkout_error_close_button")
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("checkout_error_close_button")
                     ) {
                         Text("Close")
                     }
@@ -566,17 +653,67 @@ fun SubscriptionPlansScreen(
                         tint = SaffronPrimary
                     )
                 },
-                title = { Text("Razorpay Configuration Needed") },
+                title = {
+                    Text(
+                        if (state.isPlayStoreFlow) {
+                            "Backend Verification Setup Needed"
+                        } else {
+                            "Razorpay Configuration Needed"
+                        }
+                    )
+                },
                 text = {
                     Text(
-                        "Selected: ${state.plan.nameEn} (₹${state.plan.priceInr}).\n\n" +
-                            "Online payment gateway setup is not completed yet. Configure the publishable checkout key and HTTPS backend URL in Settings -> Secrets and deploy your payment backend functions to accept real payments."
+                        if (state.isPlayStoreFlow) {
+                            "Selected: ${state.plan.nameEn} (${state.plan.playProductId}).\n\n" +
+                                "To verify Google Play purchases securely on your server, deploy the Cloud Functions in functions/ (including verifyPlaySubscription) and set your HTTPS PAYMENT_BACKEND_URL in Settings -> Secrets."
+                        } else {
+                            "Selected: ${state.plan.nameEn} (₹${state.plan.priceInr}).\n\n" +
+                                "Razorpay setup is not completed yet. Configure RAZORPAY_KEY_ID and HTTPS PAYMENT_BACKEND_URL in Settings -> Secrets and deploy your payment backend functions."
+                        }
                     )
                 },
                 confirmButton = {
                     Button(
                         onClick = onDismissCheckoutState,
-                        modifier = Modifier.testTag("checkout_config_ok_button")
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("checkout_config_ok_button")
+                    ) {
+                        Text("Understood")
+                    }
+                }
+            )
+        }
+
+        is CheckoutUiState.PlaySetupRequired -> {
+            AlertDialog(
+                onDismissRequest = onDismissCheckoutState,
+                icon = {
+                    Icon(
+                        imageVector = Icons.Default.Payment,
+                        contentDescription = null,
+                        tint = SaffronPrimary
+                    )
+                },
+                title = { Text("Play Console Product Setup Required") },
+                text = {
+                    Text(
+                        "Plan: ${state.plan.nameEn}\n" +
+                            "Product ID: ${state.plan.playProductId}\n\n" +
+                            "${state.detail}\n\n" +
+                            "Play Store Launch Checklist:\n" +
+                            "1. Upload a signed .aab to Play Console Internal Testing.\n" +
+                            "2. Create active subscriptions with IDs: gpa_pro_monthly, gpa_pro_quarterly, gpa_pro_yearly.\n" +
+                            "3. Grant Play Android Publisher API access to your Firebase service account and deploy verifyPlaySubscription in functions/."
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = onDismissCheckoutState,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("checkout_play_setup_ok_button")
                     ) {
                         Text("Understood")
                     }
@@ -589,368 +726,3 @@ fun SubscriptionPlansScreen(
     }
 }
 
-@Composable
-fun AdminPanelScreen(
-    reports: List<ModerationReport>,
-    auditLogs: List<AuditLog>,
-    sentNotifications: List<AcademyNotification> = emptyList(),
-    isSendingNotification: Boolean = false,
-    onLoadData: () -> Unit,
-    onSeedDemoTest: () -> Unit,
-    onPublishTest: (title: String, examType: String, category: String, subject: String, difficulty: String, durationMin: Long, totalMarks: Double, premium: Boolean) -> Unit,
-    onPublishRecruitment: (title: String, dept: String, advtNo: String, examType: String, vacancies: String, lastDate: String, officialSource: Boolean) -> Unit,
-    onResolveReport: (ModerationReport, Boolean) -> Unit,
-    onSendCustomNotification: (title: String, body: String, category: String, targetRoute: String, targetAudience: String, priority: String) -> Unit = { _, _, _, _, _, _ -> },
-    onDeleteNotification: (String) -> Unit = {}
-) {
-    LaunchedEffect(Unit) { onLoadData() }
-
-    var notifTitle by remember { mutableStateOf("") }
-    var notifBody by remember { mutableStateOf("") }
-    var notifCategory by remember { mutableStateOf("announcement") }
-    var notifRoute by remember { mutableStateOf("dashboard") }
-    var notifHighPriority by remember { mutableStateOf(false) }
-
-    var testTitle by remember { mutableStateOf("") }
-    var testSubject by remember { mutableStateOf("Indian Constitution") }
-    var testExam by remember { mutableStateOf("PSI") }
-    var testPremium by remember { mutableStateOf(false) }
-
-    var recTitle by remember { mutableStateOf("") }
-    var recDept by remember { mutableStateOf("Gujarat Police Recruitment Board") }
-    var recAdvt by remember { mutableStateOf("GPRB/2026/02") }
-
-    val notifCategories = listOf(
-        "announcement" to "Announcement",
-        "mock_test" to "Mock Test",
-        "recruitment" to "Recruitment",
-        "exam_result" to "Exam Result",
-        "subscription" to "Plans"
-    )
-    val notifRoutes = listOf(
-        "dashboard" to "Dashboard",
-        "tests" to "Tests",
-        "recruitments" to "Recruitments",
-        "forum" to "Forum",
-        "saved" to "Saved",
-        "subscription" to "Pro Plans"
-    )
-    val dateFmt = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.US) }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = KhakiGold)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Super Admin Control Console", style = MaterialTheme.typography.headlineSmall)
-            }
-        }
-
-        // Custom Broadcast Notification to All Users
-        item {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("admin_custom_notification_card")
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.NotificationsActive, contentDescription = null, tint = SaffronPrimary)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Column {
-                                Text("Broadcast Custom Notification", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                Text(
-                                    text = "Sends in-app alert & push notification to all app users",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        Surface(
-                            color = EmeraldSuccess.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text(
-                                text = "ALL USERS",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = EmeraldSuccess,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = notifTitle,
-                        onValueChange = { if (it.length <= 120) notifTitle = it },
-                        label = { Text("Notification Title (min 3 chars)") },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("admin_notif_title_input")
-                    )
-
-                    OutlinedTextField(
-                        value = notifBody,
-                        onValueChange = { if (it.length <= 600) notifBody = it },
-                        label = { Text("Message to All Cadets (min 5 chars)") },
-                        minLines = 3,
-                        maxLines = 5,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("admin_notif_body_input")
-                    )
-
-                    Text("Category", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(notifCategories) { (code, label) ->
-                            FilterChip(
-                                selected = notifCategory == code,
-                                onClick = { notifCategory = code },
-                                label = { Text(label) },
-                                modifier = Modifier.testTag("admin_notif_cat_$code")
-                            )
-                        }
-                    }
-
-                    Text("Open Screen on Tap", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(notifRoutes) { (code, label) ->
-                            FilterChip(
-                                selected = notifRoute == code,
-                                onClick = { notifRoute = code },
-                                label = { Text(label) },
-                                modifier = Modifier.testTag("admin_notif_route_$code")
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Important / High Priority Alert", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            Text(
-                                text = "Highlights with IMPORTANT badge & high-priority delivery",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = notifHighPriority,
-                            onCheckedChange = { notifHighPriority = it },
-                            modifier = Modifier.testTag("admin_notif_priority_switch")
-                        )
-                    }
-
-                    if (notifTitle.isNotBlank() || notifBody.isNotBlank()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = "PREVIEW • ${notifCategory.uppercase()}${if (notifHighPriority) " • IMPORTANT" else ""}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = SaffronPrimary,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = notifTitle.ifBlank { "Notification Title" },
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = notifBody.ifBlank { "Notification message preview..." },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
-                    val canSendNotif = notifTitle.trim().length >= 3 && notifBody.trim().length >= 5 && !isSendingNotification
-                    Button(
-                        onClick = {
-                            onSendCustomNotification(
-                                notifTitle.trim(),
-                                notifBody.trim(),
-                                notifCategory,
-                                notifRoute,
-                                "all",
-                                if (notifHighPriority) "high" else "normal"
-                            )
-                            notifTitle = ""
-                            notifBody = ""
-                            notifHighPriority = false
-                        },
-                        enabled = canSendNotif,
-                        colors = ButtonDefaults.buttonColors(containerColor = SaffronPrimary, contentColor = Color.White),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("admin_send_notification_button")
-                    ) {
-                        if (isSendingNotification) {
-                            CircularProgressIndicator(
-                                color = Color.White,
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Sending Broadcast...")
-                        } else {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Send Notification to All Users")
-                        }
-                    }
-                }
-            }
-        }
-
-        // Publish Test
-        item {
-            Card(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Publish New Exam Test", style = MaterialTheme.typography.titleMedium)
-                    OutlinedTextField(value = testTitle, onValueChange = { testTitle = it }, label = { Text("Test Title") }, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = testSubject, onValueChange = { testSubject = it }, label = { Text("Subject") }, modifier = Modifier.fillMaxWidth())
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        listOf("PSI", "LRD", "GPSC").forEach { ex ->
-                            FilterChip(selected = testExam == ex, onClick = { testExam = ex }, label = { Text(ex) })
-                        }
-                        Spacer(modifier = Modifier.weight(1f))
-                        Text("Pro")
-                        Switch(checked = testPremium, onCheckedChange = { testPremium = it })
-                    }
-                    Button(
-                        onClick = {
-                            if (testTitle.trim().length >= 3) {
-                                onPublishTest(testTitle.trim(), testExam, "SUBJECT", testSubject.trim(), "Medium", 20L, 20.0, testPremium)
-                                testTitle = ""
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("Publish Test & Questions to Catalog") }
-                    OutlinedButton(
-                        onClick = onSeedDemoTest,
-                        modifier = Modifier.fillMaxWidth().testTag("admin_seed_demo_test_button")
-                    ) { Text("Seed 20-Q Demo Mock Test to Firestore") }
-                }
-            }
-        }
-
-        // Publish Recruitment
-        item {
-            Card(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Publish Recruitment Notification", style = MaterialTheme.typography.titleMedium)
-                    OutlinedTextField(value = recTitle, onValueChange = { recTitle = it }, label = { Text("Notification Title") }, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = recDept, onValueChange = { recDept = it }, label = { Text("Department") }, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = recAdvt, onValueChange = { recAdvt = it }, label = { Text("Advt No.") }, modifier = Modifier.fillMaxWidth())
-                    Button(
-                        onClick = {
-                            if (recTitle.trim().length >= 3) {
-                                onPublishRecruitment(recTitle.trim(), recDept.trim(), recAdvt.trim(), "PSI", "TBA", "Check OJAS", false)
-                                recTitle = ""
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("Publish Notice") }
-                }
-            }
-        }
-
-        // Sent Broadcast Notifications History
-        if (sentNotifications.isNotEmpty()) {
-            item {
-                Text("Sent Broadcast Notifications (${sentNotifications.size})", style = MaterialTheme.typography.titleLarge)
-            }
-            items(sentNotifications.take(15), key = { it.id }) { notif ->
-                val timeStr = notif.createdAt?.toDate()?.let { dateFmt.format(it) } ?: "Just now"
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("admin_sent_notif_${notif.id}")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = "${notif.category.uppercase()} • ${notif.targetRoute} • $timeStr",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SaffronPrimary
-                            )
-                            Text(notif.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                            Text(
-                                text = notif.body,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        androidx.compose.material3.IconButton(
-                            onClick = { onDeleteNotification(notif.id) },
-                            modifier = Modifier.testTag("admin_delete_notif_${notif.id}")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Delete,
-                                contentDescription = "Delete broadcast notification",
-                                tint = MaterialTheme.colorScheme.error
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Moderation Queue
-        item {
-            Text("Pending Moderation Reports (${reports.count { it.status == "pending" }})", style = MaterialTheme.typography.titleLarge)
-        }
-        items(reports.filter { it.status == "pending" }, key = { it.id }) { rep ->
-            Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Room: ${rep.roomId} • Reason: ${rep.reason}", fontWeight = FontWeight.SemiBold)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { onResolveReport(rep, true) },
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                        ) { Text("Remove Msg") }
-                        OutlinedButton(onClick = { onResolveReport(rep, false) }) { Text("Dismiss") }
-                    }
-                }
-            }
-        }
-
-        // Immutable Audit Logs
-        item {
-            Text("Immutable Admin Audit Logs (${auditLogs.size})", style = MaterialTheme.typography.titleLarge)
-        }
-        items(auditLogs, key = { it.id }) { log ->
-            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Text("${log.action} • ${log.targetId}", style = MaterialTheme.typography.labelLarge, fontFamily = MonoFontFamily)
-                    Text("${log.actorEmail}: ${log.details}", style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-        }
-    }
-}

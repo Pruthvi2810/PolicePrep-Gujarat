@@ -121,6 +121,7 @@ dependencies {
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation(libs.billing.ktx)
   implementation(libs.razorpay.checkout)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)

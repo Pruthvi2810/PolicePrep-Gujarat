@@ -51,7 +51,7 @@ service cloud.firestore {
              data.district is string && data.district.size() >= 2 && data.district.size() <= 60 &&
              data.language in ['en', 'gu', 'hi'] &&
              data.role in ['free_user', 'premium_user', 'moderator', 'admin', 'super_admin'] &&
-             data.subscriptionTier in ['free', 'monthly', 'quarterly', 'half_yearly', 'yearly'] &&
+             data.subscriptionTier is string && data.subscriptionTier.matches('^[a-z0-9_]{2,40}$') &&
              (!('totalTests' in data) || (data.totalTests is int && data.totalTests >= 0)) &&
              (!('avgScore' in data) || (data.avgScore is number && data.avgScore >= 0)) &&
              (!('highestScore' in data) || (data.highestScore is number && data.highestScore >= 0)) &&
@@ -60,7 +60,13 @@ service cloud.firestore {
              (!('todayStudyMinutes' in data) || (data.todayStudyMinutes is int && data.todayStudyMinutes >= 0 && data.todayStudyMinutes <= 1440)) &&
              (!('aiQueriesToday' in data) || (data.aiQueriesToday is int && data.aiQueriesToday >= 0 && data.aiQueriesToday <= 500)) &&
              (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500 && (data.photoUrl == '' || data.photoUrl.matches('^https://.*')))) &&
-             (!('applyJob' in data) || (data.applyJob in ['LRD', 'PSI', 'BOTH']));
+             (!('applyJob' in data) || (data.applyJob in ['LRD', 'PSI', 'BOTH'])) &&
+             (!('accountStatus' in data) || (data.accountStatus in ['active', 'temp_blocked', 'blocked'])) &&
+             (!('blockedUntilMs' in data) || (data.blockedUntilMs is int && data.blockedUntilMs >= 0)) &&
+             (!('blockReason' in data) || (data.blockReason is string && data.blockReason.size() <= 300)) &&
+             (!('manualPaidAccess' in data) || (data.manualPaidAccess is bool)) &&
+             (!('grantedTestIds' in data) || (data.grantedTestIds is list && data.grantedTestIds.size() <= 100)) &&
+             (!('adminCreated' in data) || (data.adminCreated is bool));
     }
 
     function isValidUserPrivateInfo(data) {
@@ -143,11 +149,11 @@ service cloud.firestore {
 
     function isValidPaymentOrder(data) {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
-             data.planId in ['monthly', 'quarterly', 'half_yearly', 'yearly'] &&
+             data.planId is string && data.planId.matches('^[a-z0-9_]{2,40}$') &&
              data.planTitle is string && data.planTitle.size() >= 2 && data.planTitle.size() <= 80 &&
              data.amountInr is int && data.amountInr > 0 && data.amountInr <= 50000 &&
              data.currency == 'INR' &&
-             data.provider in ['razorpay'] &&
+             data.provider in ['razorpay', 'google_play'] &&
              data.razorpayOrderId is string && isValidId(data.razorpayOrderId) &&
              (!('razorpayPaymentId' in data) || (data.razorpayPaymentId is string && data.razorpayPaymentId.size() <= 128)) &&
              data.status in ['created', 'pending_verification', 'verified', 'failed'];
@@ -167,6 +173,7 @@ service cloud.firestore {
              data.category in ['DEMO', 'TOPIC', 'SUBJECT', 'FULL_MOCK', 'PYQ'] &&
              data.examType in ['PSI', 'LRD', 'JAIL_SEPOY', 'GPSC', 'GSSSB'] &&
              data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 80 &&
+             (!('topic' in data) || (data.topic is string && data.topic.size() <= 100)) &&
              data.difficulty in ['Easy', 'Medium', 'Hard'] &&
              data.durationMinutes is int && data.durationMinutes >= 1 && data.durationMinutes <= 300 &&
              data.totalMarks is number && data.totalMarks > 0 && data.totalMarks <= 1000 &&
@@ -184,12 +191,17 @@ service cloud.firestore {
              (!('topic' in data) || (data.topic is string && data.topic.size() <= 80)) &&
              data.questionEn is string && data.questionEn.size() >= 3 && data.questionEn.size() <= 2000 &&
              (!('questionGu' in data) || (data.questionGu is string && data.questionGu.size() <= 2000)) &&
+             (!('questionImageData' in data) || (data.questionImageData is string && data.questionImageData.size() <= 360000 && (data.questionImageData == '' || data.questionImageData.matches('^data:image/.*') || data.questionImageData.matches('^https://.*')))) &&
              data.optionsEn is list && data.optionsEn.size() == 4 &&
              data.optionsGu is list && data.optionsGu.size() == 4 &&
              data.correctIndices is list && data.correctIndices.size() >= 1 && data.correctIndices.size() <= 4 &&
              data.multiSelect is bool &&
              (!('explanationEn' in data) || (data.explanationEn is string && data.explanationEn.size() <= 2000)) &&
              (!('explanationGu' in data) || (data.explanationGu is string && data.explanationGu.size() <= 2000)) &&
+             (!('solutionImageData' in data) || (data.solutionImageData is string && data.solutionImageData.size() <= 360000 && (data.solutionImageData == '' || data.solutionImageData.matches('^data:image/.*') || data.solutionImageData.matches('^https://.*')))) &&
+             (!('solutionPdfUrl' in data) || (data.solutionPdfUrl is string && data.solutionPdfUrl.size() <= 460000 && (data.solutionPdfUrl == '' || data.solutionPdfUrl.matches('^data:application/pdf;base64,.*') || data.solutionPdfUrl.matches('^https://.*')))) &&
+             (!('solutionPdfName' in data) || (data.solutionPdfName is string && data.solutionPdfName.size() <= 120)) &&
+             (!('solutionLinkUrl' in data) || (data.solutionLinkUrl is string && data.solutionLinkUrl.size() <= 400 && (data.solutionLinkUrl == '' || data.solutionLinkUrl.matches('^https://.*')))) &&
              data.published is bool &&
              data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128;
     }
@@ -296,6 +308,29 @@ service cloud.firestore {
              data.createdByUsername is string && data.createdByUsername.size() >= 2 && data.createdByUsername.size() <= 40;
     }
 
+    function isValidSubscriptionPack(data) {
+      return data.nameEn is string && data.nameEn.size() >= 2 && data.nameEn.size() <= 80 &&
+             (!('nameGu' in data) || (data.nameGu is string && data.nameGu.size() <= 100)) &&
+             data.priceInr is int && data.priceInr >= 0 && data.priceInr <= 50000 &&
+             (!('originalPriceInr' in data) || (data.originalPriceInr is int && data.originalPriceInr >= 0 && data.originalPriceInr <= 100000)) &&
+             data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 3650 &&
+             data.durationLabel is string && data.durationLabel.size() >= 2 && data.durationLabel.size() <= 40 &&
+             (!('badge' in data) || (data.badge is string && data.badge.size() <= 30)) &&
+             data.featureKeys is list && data.featureKeys.size() <= 20 &&
+             (!('customFeatures' in data) || (data.customFeatures is list && data.customFeatures.size() <= 20)) &&
+             data.active is bool &&
+             (!('playProductId' in data) || (data.playProductId is string && data.playProductId.size() <= 80));
+    }
+
+    function isValidAdminMessage(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+             data.senderRole in ['admin', 'student'] &&
+             data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 60 &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 1500 &&
+             data.readByUser is bool;
+    }
+
     // 4. Collection Rules
     match /admins/{adminUid} {
       allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
@@ -308,15 +343,21 @@ service cloud.firestore {
       allow list: if isAdmin();
 
       allow create: if isValidId(userId) &&
-                       isOwner(userId) &&
-                       incoming().userId == request.auth.uid &&
-                       incoming().role == 'free_user' &&
-                       incoming().subscriptionTier == 'free' &&
-                       incoming().keys().hasAll(['userId', 'username', 'targetExam', 'district', 'language', 'role', 'subscriptionTier', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'username', 'photoUrl', 'targetExam', 'applyJob', 'district', 'language', 'role', 'subscriptionTier', 'totalTests', 'avgScore', 'highestScore', 'accuracyPercent', 'dailyGoalMinutes', 'todayStudyMinutes', 'aiQueriesToday', 'createdAt', 'updatedAt']) &&
                        isValidTimestamp(incoming().createdAt) &&
                        isValidTimestamp(incoming().updatedAt) &&
-                       isValidUserProfile(incoming());
+                       isValidUserProfile(incoming()) &&
+                       incoming().keys().hasAll(['userId', 'username', 'targetExam', 'district', 'language', 'role', 'subscriptionTier', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'username', 'photoUrl', 'targetExam', 'applyJob', 'district', 'language', 'role', 'subscriptionTier', 'totalTests', 'avgScore', 'highestScore', 'accuracyPercent', 'dailyGoalMinutes', 'todayStudyMinutes', 'aiQueriesToday', 'accountStatus', 'blockedUntilMs', 'blockReason', 'manualPaidAccess', 'grantedTestIds', 'adminCreated', 'createdAt', 'updatedAt']) && (
+                         (isAdmin() && incoming().userId == userId) ||
+                         (isOwner(userId) &&
+                          incoming().userId == request.auth.uid &&
+                          incoming().role == 'free_user' &&
+                          incoming().subscriptionTier == 'free' &&
+                          (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
+                          (!('manualPaidAccess' in incoming()) || incoming().manualPaidAccess == false) &&
+                          (!('grantedTestIds' in incoming()) || incoming().grantedTestIds.size() == 0) &&
+                          (!('adminCreated' in incoming()) || incoming().adminCreated == false))
+                       );
 
       allow update: if isValidId(userId) &&
                        isValidUserProfile(incoming()) &&
@@ -327,6 +368,12 @@ service cloud.firestore {
                            isOwner(userId) &&
                            incoming().role == existing().role &&
                            incoming().subscriptionTier == existing().subscriptionTier &&
+                           (!('accountStatus' in incoming()) || ('accountStatus' in existing() && incoming().accountStatus == existing().accountStatus)) &&
+                           (!('blockedUntilMs' in incoming()) || ('blockedUntilMs' in existing() && incoming().blockedUntilMs == existing().blockedUntilMs)) &&
+                           (!('blockReason' in incoming()) || ('blockReason' in existing() && incoming().blockReason == existing().blockReason)) &&
+                           (!('manualPaidAccess' in incoming()) || ('manualPaidAccess' in existing() && incoming().manualPaidAccess == existing().manualPaidAccess)) &&
+                           (!('grantedTestIds' in incoming()) || ('grantedTestIds' in existing() && incoming().grantedTestIds == existing().grantedTestIds)) &&
+                           (!('adminCreated' in incoming()) || ('adminCreated' in existing() && incoming().adminCreated == existing().adminCreated)) &&
                            incoming().diff(existing()).affectedKeys().hasOnly(['username', 'photoUrl', 'targetExam', 'applyJob', 'district', 'language', 'totalTests', 'avgScore', 'highestScore', 'accuracyPercent', 'dailyGoalMinutes', 'todayStudyMinutes', 'aiQueriesToday', 'updatedAt'])
                          )
                        );
@@ -340,8 +387,8 @@ service cloud.firestore {
 
         allow create: if isValidId(userId) &&
                          docId == 'info' &&
-                         isOwner(userId) &&
-                         incoming().userId == request.auth.uid &&
+                         (isOwner(userId) || isAdmin()) &&
+                         incoming().userId == userId &&
                          incoming().keys().hasAll(['userId', 'fullName', 'createdAt', 'updatedAt']) &&
                          incoming().keys().hasOnly(['userId', 'fullName', 'email', 'mobileNumber', 'dob', 'gender', 'reservationCategory', 'otpVerified', 'otpChannel', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
@@ -358,6 +405,35 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'email', 'mobileNumber', 'dob', 'gender', 'reservationCategory', 'otpVerified', 'otpChannel', 'updatedAt']);
 
         allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Direct Admin <-> User Messaging
+      match /admin_messages/{messageId} {
+        allow get: if isValidId(userId) && isValidId(messageId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+        allow create: if isValidId(userId) && isValidId(messageId) &&
+                         isSignedIn() &&
+                         incoming().userId == userId &&
+                         incoming().senderId == request.auth.uid &&
+                         ((isAdmin() && incoming().senderRole == 'admin') ||
+                          (isOwner(userId) && incoming().senderRole == 'student')) &&
+                         incoming().keys().hasAll(['userId', 'senderId', 'senderRole', 'senderName', 'text', 'readByUser', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'senderId', 'senderRole', 'senderName', 'text', 'readByUser', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidAdminMessage(incoming());
+
+        allow update: if isValidId(userId) && isValidId(messageId) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().createdAt == existing().createdAt && (
+                           isAdmin() || (
+                             isOwner(userId) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['readByUser', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isValidId(userId) && isValidId(messageId) && isAdmin();
       }
 
       // User Test Attempts (with terminal state lock)
@@ -554,7 +630,7 @@ service cloud.firestore {
                        isAdmin() &&
                        incoming().createdBy == request.auth.uid &&
                        incoming().keys().hasAll(['title', 'category', 'examType', 'subject', 'difficulty', 'durationMinutes', 'totalMarks', 'negativeMarking', 'premium', 'published', 'questionCount', 'createdBy', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['title', 'titleGu', 'category', 'examType', 'subject', 'difficulty', 'durationMinutes', 'totalMarks', 'negativeMarking', 'premium', 'published', 'questionCount', 'createdBy', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['title', 'titleGu', 'category', 'examType', 'subject', 'topic', 'difficulty', 'durationMinutes', 'totalMarks', 'negativeMarking', 'premium', 'published', 'questionCount', 'createdBy', 'createdAt', 'updatedAt']) &&
                        isValidTimestamp(incoming().createdAt) &&
                        isValidTimestamp(incoming().updatedAt) &&
                        isValidExamTest(incoming());
@@ -569,17 +645,34 @@ service cloud.firestore {
       allow delete: if isValidId(testId) && isAdmin();
 
       match /questions/{questionId} {
-        function isPaidOrAdmin() {
+        function userDocExists() {
+          return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+        }
+        function userDocData() {
+          return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+        }
+        function isPaidOrGranted() {
           return isAdmin() || (
-            exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.subscriptionTier != 'free'
+            userDocExists() && (
+              userDocData().subscriptionTier != 'free' ||
+              ('manualPaidAccess' in userDocData() && userDocData().manualPaidAccess == true) ||
+              ('grantedTestIds' in userDocData() && testId in userDocData().grantedTestIds)
+            )
+          );
+        }
+        function isNotBlocked() {
+          return isAdmin() || !userDocExists() || (
+            (!('accountStatus' in userDocData()) || userDocData().accountStatus != 'blocked')
           );
         }
         function canReadTestQuestions() {
-          return isAdmin() ||
-            !exists(/databases/$(database)/documents/tests/$(testId)) ||
-            get(/databases/$(database)/documents/tests/$(testId)).data.premium != true ||
-            isPaidOrAdmin();
+          return isAdmin() || (
+            isNotBlocked() && (
+              !exists(/databases/$(database)/documents/tests/$(testId)) ||
+              get(/databases/$(database)/documents/tests/$(testId)).data.premium != true ||
+              isPaidOrGranted()
+            )
+          );
         }
 
         allow get: if isValidId(testId) && isValidId(questionId) && isSignedIn() && (existing().published == true || isAdmin()) && canReadTestQuestions();
@@ -592,7 +685,7 @@ service cloud.firestore {
                          incoming().createdBy == request.auth.uid &&
                          incoming().testId == testId &&
                          incoming().keys().hasAll(['testId', 'orderIndex', 'subject', 'questionEn', 'optionsEn', 'optionsGu', 'correctIndices', 'multiSelect', 'published', 'createdBy', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['testId', 'orderIndex', 'subject', 'topic', 'questionEn', 'questionGu', 'optionsEn', 'optionsGu', 'correctIndices', 'multiSelect', 'explanationEn', 'explanationGu', 'published', 'createdBy', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['testId', 'orderIndex', 'subject', 'topic', 'questionEn', 'questionGu', 'questionImageData', 'optionsEn', 'optionsGu', 'correctIndices', 'multiSelect', 'explanationEn', 'explanationGu', 'solutionImageData', 'solutionPdfUrl', 'solutionPdfName', 'solutionLinkUrl', 'published', 'createdBy', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          isValidTimestamp(incoming().updatedAt) &&
                          isValidExamQuestion(incoming());
@@ -804,6 +897,27 @@ service cloud.firestore {
                        isValidTimestamp(incoming().updatedAt);
 
       allow delete: if isValidId(notificationId) && isAdmin();
+    }
+
+    // Dynamic Subscription Packs (Admin-managed, signed-in users read)
+    match /subscription_plans/{planId} {
+      allow get, list: if isSignedIn();
+
+      allow create: if isValidId(planId) &&
+                       isAdmin() &&
+                       incoming().keys().hasAll(['nameEn', 'priceInr', 'durationDays', 'durationLabel', 'featureKeys', 'active', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['nameEn', 'nameGu', 'priceInr', 'originalPriceInr', 'durationDays', 'durationLabel', 'badge', 'featureKeys', 'customFeatures', 'active', 'playProductId', 'createdAt', 'updatedAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       isValidSubscriptionPack(incoming());
+
+      allow update: if isValidId(planId) &&
+                       isAdmin() &&
+                       isValidSubscriptionPack(incoming()) &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt);
+
+      allow delete: if isValidId(planId) && isAdmin();
     }
   }
 }

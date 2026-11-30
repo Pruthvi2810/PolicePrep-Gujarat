@@ -92,6 +92,7 @@ fun ToppersLeaderboardScreen(
     currentUserId: String?,
     currentUserDistrict: String,
     isGuestMode: Boolean,
+    hasFullAnalytics: Boolean = true,
     onSelectExamFilter: (String) -> Unit,
     onStartMockTest: () -> Unit,
     onSignInClick: () -> Unit
@@ -407,7 +408,8 @@ fun ToppersLeaderboardScreen(
                     if (currentUserDistrict.isNotBlank()) {
                         FilterChip(
                             selected = districtOnly,
-                            onClick = { districtOnly = !districtOnly },
+                            onClick = { if (hasFullAnalytics) districtOnly = !districtOnly },
+                            enabled = hasFullAnalytics,
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Default.LocationOn,
@@ -415,7 +417,13 @@ fun ToppersLeaderboardScreen(
                                     modifier = Modifier.size(16.dp)
                                 )
                             },
-                            label = { Text(currentUserDistrict, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            label = {
+                                Text(
+                                    text = if (hasFullAnalytics) currentUserDistrict else "$currentUserDistrict (Pro)",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             modifier = Modifier.testTag("toppers_district_filter_chip")
                         )
                     }

@@ -649,17 +649,20 @@ fun FitnessTrackerScreen(
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = localized(language, "Logged Ground Sessions", "નોંધાયેલ ગ્રાઉન્ડ સત્રો"),
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
                     text = "${logs.size} logged",
                     style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    softWrap = false,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -702,14 +705,15 @@ private fun StandardProgressGauge(
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = title,
                     style = MaterialTheme.typography.labelLarge,
                     color = Color.White,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
                 )
                 Surface(
                     color = accent.copy(alpha = 0.24f),
@@ -720,6 +724,8 @@ private fun StandardProgressGauge(
                         style = MaterialTheme.typography.labelSmall,
                         color = if (summary.isQualified) EmeraldSuccess else KhakiGold,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                     )
                 }
@@ -763,20 +769,36 @@ private fun RunningTimingChartCard(
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Icon(Icons.Default.Timer, contentDescription = null, tint = SaffronPrimary)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Running Timing Progress", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "Running Timing Progress",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2
+                    )
                 }
-                Text(
-                    text = "Cutoff ≤ ${formatDurationMmSs(standard.maxRunTimeSeconds)}",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = MonoFontFamily,
-                    color = EmeraldSuccess
-                )
+                Surface(
+                    color = EmeraldSuccess.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text(
+                        text = "Cutoff ≤ ${formatDurationMmSs(standard.maxRunTimeSeconds)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = MonoFontFamily,
+                        color = EmeraldSuccess,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
             }
 
             if (runningLogs.isEmpty()) {
@@ -906,20 +928,36 @@ private fun LongJumpProgressChartCard(
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Icon(Icons.Default.TrendingUp, contentDescription = null, tint = EmeraldSuccess)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Long Jump Distance Progress", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "Long Jump Distance Progress",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2
+                    )
                 }
-                Text(
-                    text = "Target ≥ ${String.format(Locale.US, "%.2f", standard.longJumpTargetMeters)}m",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = MonoFontFamily,
-                    color = EmeraldSuccess
-                )
+                Surface(
+                    color = EmeraldSuccess.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text(
+                        text = "Target ≥ ${String.format(Locale.US, "%.2f", standard.longJumpTargetMeters)}m",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = MonoFontFamily,
+                        color = EmeraldSuccess,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
             }
 
             if (jumpLogs.isEmpty()) {

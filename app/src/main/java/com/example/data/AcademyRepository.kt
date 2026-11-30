@@ -3,16 +3,20 @@ package com.example.data
 import android.content.Context
 import com.example.R
 import com.example.core.LocalAccountProfile
+import com.example.core.MediaAttachmentUtils
 import com.example.core.OperationType
 import com.example.core.handleFirestoreError
 import com.example.model.AcademyNotification
+import com.example.model.AdminDirectMessage
 import com.example.model.AdminPrivilegeCheck
+import com.example.model.AdminUserDetail
 import com.example.model.AiConversation
 import com.example.model.AuditLog
 import com.example.model.CommunityMessage
 import com.example.model.ExamQuestion
 import com.example.model.ExamTestRecord
 import com.example.model.FitnessLog
+import com.example.model.FirestoreSubscriptionPack
 import com.example.model.ForumReply
 import com.example.model.ForumThread
 import com.example.model.LeaderboardEntry
@@ -22,6 +26,7 @@ import com.example.model.RecruitmentNotice
 import com.example.model.SavedQuestion
 import com.example.model.SyllabusProgress
 import com.example.model.TestAttempt
+import com.example.model.UserGrowthStats
 import com.example.model.UserPrivateInfo
 import com.example.model.UserProfile
 import com.google.firebase.Firebase
@@ -1099,11 +1104,19 @@ class AcademyRepository(
         testId: String,
         orderIndex: Int,
         q: ExamQuestion,
-        uid: String
+        uid: String,
+        preserveCreatedAt: com.google.firebase.Timestamp? = null,
+        preserveCreatedBy: String? = null
     ): Map<String, Any> {
         val normalizedEnOpts = (q.optionsEn + listOf("", "", "", "")).take(4)
         val normalizedGuOpts = (q.optionsGu.ifEmpty { normalizedEnOpts } + listOf("", "", "", "")).take(4)
         val validCorrect = q.correctIndices.filter { it in 0..3 }.ifEmpty { listOf(0) }.take(4)
+        val safeQImg = q.questionImageData.trim().takeIf { MediaAttachmentUtils.isSafeImageData(it) }.orEmpty()
+        val safeSolImg = q.solutionImageData.trim().takeIf { MediaAttachmentUtils.isSafeImageData(it) }.orEmpty()
+        val safeSolPdf = q.solutionPdfUrl.trim().takeIf { MediaAttachmentUtils.isSafePdfDataOrUrl(it) }.orEmpty()
+        val safeSolPdfName = q.solutionPdfName.trim().take(120)
+        val safeSolLink = MediaAttachmentUtils.sanitizeHttpsUrl(q.solutionLinkUrl)
+
         return mapOf(
             "testId" to testId,
             "orderIndex" to orderIndex.coerceIn(0, 500),
@@ -1111,15 +1124,20 @@ class AcademyRepository(
             "topic" to q.topic.trim().take(80),
             "questionEn" to q.questionEn.trim().ifBlank { "Question ${orderIndex + 1}" }.take(2000),
             "questionGu" to q.questionGu.trim().take(2000),
+            "questionImageData" to safeQImg,
             "optionsEn" to normalizedEnOpts,
             "optionsGu" to normalizedGuOpts,
             "correctIndices" to validCorrect,
             "multiSelect" to q.multiSelect,
             "explanationEn" to q.explanationEn.trim().take(2000),
             "explanationGu" to q.explanationGu.trim().take(2000),
+            "solutionImageData" to safeSolImg,
+            "solutionPdfUrl" to safeSolPdf,
+            "solutionPdfName" to safeSolPdfName,
+            "solutionLinkUrl" to safeSolLink,
             "published" to true,
-            "createdBy" to uid,
-            "createdAt" to FieldValue.serverTimestamp(),
+            "createdBy" to (preserveCreatedBy?.ifBlank { uid } ?: uid),
+            "createdAt" to (preserveCreatedAt ?: FieldValue.serverTimestamp()),
             "updatedAt" to FieldValue.serverTimestamp()
         )
     }
@@ -1140,6 +1158,7 @@ class AcademyRepository(
                 "category" to test.category,
                 "examType" to test.examType,
                 "subject" to test.subject.take(80),
+                "topic" to test.topic.trim().take(100),
                 "difficulty" to test.difficulty,
                 "durationMinutes" to test.durationMinutes.coerceIn(1L, 300L),
                 "totalMarks" to test.totalMarks.coerceIn(1.0, 1000.0),
@@ -1151,21 +1170,98 @@ class AcademyRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            val batch = db.batch()
             val testRef = db.document(path)
-            batch.set(testRef, payload)
-            questions.forEachIndexed { idx, q ->
-                val qId = q.id.ifBlank { "q_${idx + 1}" }
-                val qRef = testRef.collection("questions").document(qId)
-                batch.set(qRef, toQuestionPayload(testId, idx, q, uid))
+            testRef.set(payload).await()
+
+            questions.chunked(250).forEachIndexed { chunkIdx, chunk ->
+                val batch = db.batch()
+                chunk.forEachIndexed { localIdx, q ->
+                    val globalIdx = chunkIdx * 250 + localIdx
+                    val qId = q.id.ifBlank { "q_${globalIdx + 1}" }
+                    val qRef = testRef.collection("questions").document(qId)
+                    batch.set(qRef, toQuestionPayload(testId, globalIdx, q, uid))
+                }
+                batch.commit().await()
             }
-            batch.commit().await()
             writeAuditLog(uid, email, "PUBLISH_TEST", testId, "Published test (${questions.size} Qs): ${test.title}")
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminFetchAllTests(): Result<List<ExamTestRecord>> {
+        requireUserId()
+        return try {
+            val snap = db.collection("tests").get().await()
+            val list = snap.toObjects(ExamTestRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                .sortedByDescending { it.createdAt?.seconds ?: 0L }
+            Result.success(list)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, "tests")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminFetchTestQuestions(testId: String): Result<List<ExamQuestion>> {
+        requireUserId()
+        val safeTestId = requireSafeDocId(testId, "test")
+        return try {
+            val snap = db.collection("tests").document(safeTestId).collection("questions").get().await()
+            val list = snap.toObjects(ExamQuestion::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                .sortedBy { it.orderIndex }
+            Result.success(list)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, "tests/$safeTestId/questions")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminUpdateQuestionAndSolution(testId: String, question: ExamQuestion): Result<Unit> {
+        val uid = requireUserId()
+        val email = auth.currentUser?.email ?: "admin"
+        val safeTestId = requireSafeDocId(testId, "test")
+        val qId = requireSafeDocId(question.id.ifBlank { "q_${question.orderIndex + 1}" }, "question")
+        val testRef = db.collection("tests").document(safeTestId)
+        val qRef = testRef.collection("questions").document(qId)
+        return try {
+            val existingSnap = qRef.get().await()
+            val existingCreatedAt = if (existingSnap.exists()) existingSnap.getTimestamp("createdAt") else null
+            val existingCreatedBy = if (existingSnap.exists()) existingSnap.getString("createdBy") else null
+            val payload = toQuestionPayload(
+                testId = safeTestId,
+                orderIndex = question.orderIndex,
+                q = question,
+                uid = uid,
+                preserveCreatedAt = existingCreatedAt,
+                preserveCreatedBy = existingCreatedBy
+            )
+            qRef.set(payload).await()
+            if (!existingSnap.exists()) {
+                val totalQs = testRef.collection("questions").get().await().size().toLong().coerceIn(1L, 300L)
+                runCatching {
+                    testRef.update(
+                        mapOf(
+                            "questionCount" to totalQs,
+                            "totalMarks" to totalQs.toDouble(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
+            }
+            writeAuditLog(uid, email, "UPDATE_SOLUTION", "${safeTestId}_$qId", "Updated Q${question.orderIndex + 1} question & solution media")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, qRef.path)
             Result.failure(e)
         }
     }
@@ -1486,6 +1582,369 @@ class AcademyRepository(
             } else {
                 messaging.unsubscribeFromTopic("academy_announcements").await()
             }
+        }
+    }
+
+    // --- ADMIN USER MANAGEMENT, MESSAGING & SUBSCRIPTION PACKS ---
+
+    suspend fun adminFetchAllUsers(): Result<List<UserProfile>> {
+        requireUserId()
+        return try {
+            val snap = db.collection("users").get().await()
+            val list = snap.toObjects(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                .sortedByDescending { it.updatedAt?.seconds ?: it.createdAt?.seconds ?: 0L }
+            Result.success(list)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, "users")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminFetchUserDetail(user: UserProfile): Result<AdminUserDetail> {
+        requireUserId()
+        val safeUid = requireSafeDocId(user.userId.ifBlank { user.id }, "user")
+        return try {
+            val privateSnap = runCatching {
+                db.collection("users").document(safeUid).collection("private").document("info").get().await()
+            }.getOrNull()
+            val privateInfo = privateSnap?.takeIf { it.exists() }
+                ?.toObject(UserPrivateInfo::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+
+            val attemptsSnap = db.collection("users").document(safeUid).collection("test_attempts")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(50)
+                .get()
+                .await()
+            val attempts = attemptsSnap.toObjects(TestAttempt::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+
+            val fitnessSnap = db.collection("users").document(safeUid).collection("fitness_logs")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(50)
+                .get()
+                .await()
+            val fitnessLogs = fitnessSnap.toObjects(FitnessLog::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+
+            val growth = UserGrowthStats.compute(attempts, fitnessLogs)
+            Result.success(
+                AdminUserDetail(
+                    user = user,
+                    privateInfo = privateInfo,
+                    attempts = attempts,
+                    fitnessLogs = fitnessLogs,
+                    growth = growth,
+                    isLoading = false
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "users/$safeUid")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminCreateManagedUser(
+        username: String,
+        fullName: String,
+        email: String,
+        mobile: String,
+        targetExam: String,
+        district: String,
+        makePaid: Boolean,
+        tierId: String = "monthly"
+    ): Result<UserProfile> {
+        val adminUid = requireUserId()
+        val adminEmail = auth.currentUser?.email ?: "admin"
+        val cleanUsername = username.trim().replace(Regex("[^a-zA-Z0-9_ ]"), "").take(30)
+        require(cleanUsername.length >= 2) { "Username must be at least 2 characters." }
+        val newUid = "usr_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val resolvedTier = if (makePaid) tierId.trim().lowercase().ifBlank { "monthly" } else "free"
+        val resolvedRole = if (makePaid) "premium_user" else "free_user"
+        val safeExam = if (targetExam in setOf("PSI", "LRD", "JAIL_SEPOY", "GPSC", "GSSSB")) targetExam else "PSI"
+        val safeDistrict = district.trim().takeIf { it.length in 2..60 } ?: "Gandhinagar"
+
+        return try {
+            val publicRef = db.collection("users").document(newUid)
+            val payload = mapOf(
+                "userId" to newUid,
+                "username" to cleanUsername,
+                "photoUrl" to "",
+                "targetExam" to safeExam,
+                "applyJob" to if (safeExam == "LRD") "LRD" else "PSI",
+                "district" to safeDistrict,
+                "language" to "en",
+                "role" to resolvedRole,
+                "subscriptionTier" to resolvedTier,
+                "totalTests" to 0L,
+                "avgScore" to 0.0,
+                "highestScore" to 0.0,
+                "accuracyPercent" to 0.0,
+                "dailyGoalMinutes" to 60L,
+                "todayStudyMinutes" to 0L,
+                "aiQueriesToday" to 0L,
+                "accountStatus" to "active",
+                "blockedUntilMs" to 0L,
+                "blockReason" to "",
+                "manualPaidAccess" to makePaid,
+                "grantedTestIds" to emptyList<String>(),
+                "adminCreated" to true,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            publicRef.set(payload).await()
+
+            val cleanName = fullName.trim().ifBlank { cleanUsername }.take(80)
+            publicRef.collection("private").document("info").set(
+                mapOf(
+                    "userId" to newUid,
+                    "fullName" to cleanName,
+                    "email" to email.trim().take(120),
+                    "mobileNumber" to mobile.trim().take(20),
+                    "dob" to "",
+                    "gender" to "Unspecified",
+                    "reservationCategory" to "GENERAL",
+                    "otpVerified" to false,
+                    "otpChannel" to "",
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+
+            writeAuditLog(adminUid, adminEmail, "CREATE_USER", newUid, "Added user $cleanUsername ($resolvedTier)")
+            Result.success(
+                UserProfile(
+                    id = newUid,
+                    userId = newUid,
+                    username = cleanUsername,
+                    targetExam = safeExam,
+                    district = safeDistrict,
+                    role = resolvedRole,
+                    subscriptionTier = resolvedTier,
+                    manualPaidAccess = makePaid,
+                    adminCreated = true
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "users/$newUid")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminUpdateUserAccessAndStatus(
+        targetUser: UserProfile,
+        subscriptionTier: String,
+        manualPaidAccess: Boolean,
+        grantedTestIds: List<String>,
+        accountStatus: String,
+        blockedUntilMs: Long,
+        blockReason: String
+    ): Result<Unit> {
+        val adminUid = requireUserId()
+        val adminEmail = auth.currentUser?.email ?: "admin"
+        val safeUid = requireSafeDocId(targetUser.userId.ifBlank { targetUser.id }, "user")
+        val cleanTier = subscriptionTier.trim().lowercase().ifBlank { "free" }
+        val safeStatus = if (accountStatus in setOf("active", "temp_blocked", "blocked")) accountStatus else "active"
+        val preservePrivilegedRole = targetUser.role in setOf("admin", "super_admin", "moderator")
+        val nextRole = when {
+            preservePrivilegedRole -> targetUser.role
+            manualPaidAccess || cleanTier != "free" -> "premium_user"
+            else -> "free_user"
+        }
+        val cleanGrants = grantedTestIds.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(100)
+        return try {
+            db.collection("users").document(safeUid).update(
+                mapOf(
+                    "role" to nextRole,
+                    "subscriptionTier" to cleanTier,
+                    "manualPaidAccess" to manualPaidAccess,
+                    "grantedTestIds" to cleanGrants,
+                    "accountStatus" to safeStatus,
+                    "blockedUntilMs" to blockedUntilMs.coerceAtLeast(0L),
+                    "blockReason" to blockReason.trim().take(300),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            writeAuditLog(
+                adminUid,
+                adminEmail,
+                "UPDATE_USER_ACCESS",
+                safeUid,
+                "tier=$cleanTier, paid=$manualPaidAccess, status=$safeStatus, granted=${cleanGrants.size}"
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "users/$safeUid")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminDeleteUser(targetUserId: String, username: String): Result<Unit> {
+        val adminUid = requireUserId()
+        val adminEmail = auth.currentUser?.email ?: "admin"
+        val safeUid = requireSafeDocId(targetUserId, "user")
+        require(safeUid != adminUid) { "You cannot delete your own active Admin account." }
+        return try {
+            runCatching {
+                db.collection("users").document(safeUid).collection("private").document("info").delete().await()
+            }
+            db.collection("users").document(safeUid).delete().await()
+            writeAuditLog(adminUid, adminEmail, "DELETE_USER", safeUid, "Deleted user $username")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, "users/$safeUid")
+            Result.failure(e)
+        }
+    }
+
+    fun observeAdminDirectMessages(targetUserId: String, observerUid: String): Flow<List<AdminDirectMessage>> = flow {
+        val safeUid = requireSafeDocId(targetUserId, "user")
+        val path = "users/$safeUid/admin_messages"
+        emitAll(
+            db.collection("users").document(safeUid).collection("admin_messages")
+                .orderBy("createdAt", Query.Direction.ASCENDING)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(AdminDirectMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                .logFirestoreErrors(OperationType.LIST, path, observerUid)
+        )
+    }
+
+    suspend fun sendAdminDirectMessage(
+        targetUserId: String,
+        senderRole: String,
+        senderName: String,
+        text: String
+    ): Result<Unit> {
+        val senderUid = requireUserId()
+        val safeUid = requireSafeDocId(targetUserId, "user")
+        val cleanText = text.trim()
+        require(cleanText.length in 1..1500) { "Message must be 1 to 1500 characters." }
+        val cleanRole = if (senderRole == "admin") "admin" else "student"
+        val cleanName = senderName.trim().ifBlank { if (cleanRole == "admin") "Super Admin" else "Cadet" }.take(60)
+        val msgId = "msg_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val path = "users/$safeUid/admin_messages/$msgId"
+        return try {
+            db.document(path).set(
+                mapOf(
+                    "userId" to safeUid,
+                    "senderId" to senderUid,
+                    "senderRole" to cleanRole,
+                    "senderName" to cleanName,
+                    "text" to cleanText,
+                    "readByUser" to (cleanRole == "student"),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            if (cleanRole == "admin") {
+                val adminEmail = auth.currentUser?.email ?: "admin"
+                writeAuditLog(senderUid, adminEmail, "MESSAGE_USER", safeUid, "Sent direct message to $safeUid")
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun markDirectMessagesReadByUser(userId: String, messages: List<AdminDirectMessage>): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        if (uid != userId) return Result.success(Unit)
+        val unread = messages.filter { it.senderRole == "admin" && !it.readByUser && it.id.isNotBlank() }
+        if (unread.isEmpty()) return Result.success(Unit)
+        return try {
+            val batch = db.batch()
+            unread.take(50).forEach { msg ->
+                val ref = db.collection("users").document(uid).collection("admin_messages").document(msg.id)
+                batch.update(ref, mapOf("readByUser" to true, "updatedAt" to FieldValue.serverTimestamp()))
+            }
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Result.success(Unit)
+        }
+    }
+
+    fun observeSubscriptionPacks(userId: String): Flow<List<FirestoreSubscriptionPack>> = flow {
+        val path = "subscription_plans"
+        emitAll(
+            db.collection("subscription_plans")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(FirestoreSubscriptionPack::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedBy { it.priceInr }
+                }
+                .logFirestoreErrors(OperationType.LIST, path, userId)
+        )
+    }
+
+    suspend fun adminUpsertSubscriptionPack(pack: FirestoreSubscriptionPack): Result<Unit> {
+        val adminUid = requireUserId()
+        val adminEmail = auth.currentUser?.email ?: "admin"
+        val cleanId = pack.id.trim().lowercase()
+            .replace(Regex("[^a-z0-9_]"), "_")
+            .trim('_')
+            .ifBlank { "pack_${UUID.randomUUID().toString().replace("-", "").take(8)}" }
+            .take(40)
+        val finalId = if (cleanId.length < 2) "pack_$cleanId" else cleanId
+        val docRef = db.collection("subscription_plans").document(finalId)
+        return try {
+            val cleanName = pack.nameEn.trim()
+            require(cleanName.length in 2..80) { "Pack name must be 2 to 80 characters." }
+            val existing = docRef.get().await()
+            val existingCreated = if (existing.exists()) existing.getTimestamp("createdAt") else null
+            val payload = mapOf(
+                "nameEn" to cleanName,
+                "nameGu" to pack.nameGu.trim().ifBlank { cleanName }.take(100),
+                "priceInr" to pack.priceInr.coerceIn(0, 50000),
+                "originalPriceInr" to pack.originalPriceInr.coerceIn(pack.priceInr, 100000),
+                "durationDays" to pack.durationDays.coerceIn(1, 3650),
+                "durationLabel" to pack.durationLabel.trim().ifBlank { "${pack.durationDays.coerceIn(1, 3650)} Days" }.take(40),
+                "badge" to pack.badge.trim().take(30),
+                "featureKeys" to pack.featureKeys.distinct().take(20),
+                "customFeatures" to pack.customFeatures.map { it.trim() }.filter { it.isNotBlank() }.take(20),
+                "active" to pack.active,
+                "playProductId" to pack.playProductId.trim().take(80),
+                "createdAt" to (existingCreated ?: FieldValue.serverTimestamp()),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            docRef.set(payload).await()
+            writeAuditLog(adminUid, adminEmail, "SAVE_SUBSCRIPTION_PACK", finalId, "Saved pack $cleanName (₹${pack.priceInr}, ${pack.featureKeys.size} features)")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminDeleteSubscriptionPack(packId: String): Result<Unit> {
+        val adminUid = requireUserId()
+        val adminEmail = auth.currentUser?.email ?: "admin"
+        val safeId = requireSafeDocId(packId, "subscription pack")
+        return try {
+            db.collection("subscription_plans").document(safeId).delete().await()
+            writeAuditLog(adminUid, adminEmail, "DELETE_SUBSCRIPTION_PACK", safeId, "Deleted pack $safeId")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, "subscription_plans/$safeId")
+            Result.failure(e)
         }
     }
 

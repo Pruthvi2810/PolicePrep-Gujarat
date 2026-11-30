@@ -15,6 +15,7 @@ const { getAuth } = require("firebase-admin/auth");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { getMessaging } = require("firebase-admin/messaging");
 const nodemailer = require("nodemailer");
+const { GoogleAuth } = require("google-auth-library");
 
 initializeApp();
 
@@ -31,6 +32,14 @@ const PLAN_CATALOG = Object.freeze({
   half_yearly: { title: "Half-Yearly Mission Batch", amountInr: 799, amountPaise: 79900 },
   yearly: { title: "Yearly Khaki Mission", amountInr: 1299, amountPaise: 129900 },
 });
+
+const PLAY_PRODUCT_TO_PLAN = Object.freeze({
+  gpa_pro_monthly: "monthly",
+  gpa_pro_quarterly: "quarterly",
+  gpa_pro_yearly: "yearly",
+});
+
+const ANDROID_PACKAGE_NAME = process.env.ANDROID_PACKAGE_NAME || "com.aistudio.policeacademy.gpamzq";
 
 function timingSafeHexEquals(expectedHex, actualHex) {
   if (typeof expectedHex !== "string" || typeof actualHex !== "string") {
@@ -125,13 +134,19 @@ async function sendUserPushNotification(uid, { title, body, type, route }) {
   }
 }
 
-async function activateVerifiedSubscription(uid, planId, razorpayOrderId, razorpayPaymentId) {
+async function activateVerifiedSubscription(
+  uid,
+  planId,
+  orderRefId,
+  paymentRefId,
+  provider = "razorpay"
+) {
   const plan = PLAN_CATALOG[planId];
   if (!plan) {
     throw new Error(`Invalid subscription planId: ${planId}`);
   }
   const userRef = db.collection("users").doc(uid);
-  const orderRef = userRef.collection("payment_orders").doc(razorpayOrderId);
+  const orderRef = userRef.collection("payment_orders").doc(orderRefId);
 
   let didActivate = false;
   await db.runTransaction(async (tx) => {
@@ -148,9 +163,9 @@ async function activateVerifiedSubscription(uid, planId, razorpayOrderId, razorp
       planTitle: plan.title,
       amountInr: plan.amountInr,
       currency: "INR",
-      provider: "razorpay",
-      razorpayOrderId,
-      razorpayPaymentId,
+      provider,
+      razorpayOrderId: orderRefId,
+      razorpayPaymentId: paymentRefId,
       status: "verified",
       updatedAt: FieldValue.serverTimestamp(),
     };
@@ -639,6 +654,104 @@ exports.verifyEmailOtp = onRequest(
     } catch (err) {
       console.error("verifyEmailOtp internal failure:", err?.code || err?.name || "error");
       return res.status(500).json({ error: "Email OTP verification failed. Please try again." });
+    }
+  }
+);
+
+// --- GOOGLE PLAY BILLING SERVER VERIFICATION ---
+exports.verifyPlaySubscription = onRequest(
+  {
+    cors: false,
+  },
+  async (req, res) => {
+    if (req.method !== "POST") {
+      return res.status(405).json({ error: "Method not allowed" });
+    }
+    try {
+      const decoded = await authenticateUser(req);
+      const uid = decoded.uid;
+
+      const productId = typeof req.body?.productId === "string" ? req.body.productId.trim() : "";
+      const purchaseToken = typeof req.body?.purchaseToken === "string" ? req.body.purchaseToken.trim() : "";
+      const rawPlayOrderId = typeof req.body?.orderId === "string" ? req.body.orderId.trim().slice(0, 120) : "";
+
+      const planId = PLAY_PRODUCT_TO_PLAN[productId];
+      if (!planId || !purchaseToken || purchaseToken.length > 1024) {
+        return res.status(400).json({ error: "Invalid Google Play productId or purchaseToken." });
+      }
+
+      const authClient = new GoogleAuth({
+        scopes: ["https://www.googleapis.com/auth/androidpublisher"],
+      });
+      const client = await authClient.getClient();
+      const accessTokenResp = await client.getAccessToken();
+      const accessToken = typeof accessTokenResp === "string" ? accessTokenResp : accessTokenResp?.token;
+      if (!accessToken) {
+        return res.status(503).json({ error: "Unable to authenticate with Google Play Developer API." });
+      }
+
+      const encodedPkg = encodeURIComponent(ANDROID_PACKAGE_NAME);
+      const encodedToken = encodeURIComponent(purchaseToken);
+      const encodedProd = encodeURIComponent(productId);
+
+      const subResp = await fetch(
+        `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodedPkg}/purchases/subscriptionsv2/tokens/${encodedToken}`,
+        {
+          method: "GET",
+          headers: { Authorization: `Bearer ${accessToken}` },
+        }
+      );
+
+      if (!subResp.ok) {
+        console.warn("Google Play verification rejected with HTTP status:", subResp.status);
+        return res.status(400).json({
+          error: "Could not verify subscription with Google Play Developer API. Ensure Play Console API access is linked.",
+        });
+      }
+
+      const subData = await subResp.json();
+      const subState = subData?.subscriptionState || "";
+      const isEntitled =
+        subState === "SUBSCRIPTION_STATE_ACTIVE" ||
+        subState === "SUBSCRIPTION_STATE_IN_GRACE_PERIOD";
+
+      if (!isEntitled) {
+        return res.status(402).json({
+          error: `Subscription is not active (state: ${subState || "UNKNOWN"}).`,
+        });
+      }
+
+      if (subData?.acknowledgementState !== "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED") {
+        await fetch(
+          `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodedPkg}/purchases/subscriptions/${encodedProd}/tokens/${encodedToken}:acknowledge`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ developerPayload: uid }),
+          }
+        );
+      }
+
+      const safeOrderDocId = `play_${crypto.createHash("sha256").update(purchaseToken).digest("hex").slice(0, 24)}`;
+      const playOrderRef = rawPlayOrderId || subData?.latestOrderId || safeOrderDocId;
+
+      await activateVerifiedSubscription(uid, planId, safeOrderDocId, playOrderRef, "google_play");
+
+      return res.status(200).json({
+        verified: true,
+        planId,
+        orderId: playOrderRef,
+      });
+    } catch (err) {
+      const code = err.statusCode >= 400 && err.statusCode < 500 ? err.statusCode : 500;
+      const clientMessage = code < 500 ? err.message : "Google Play subscription verification failed.";
+      if (code >= 500) {
+        console.error("verifyPlaySubscription internal failure:", err?.code || err?.name || "error");
+      }
+      return res.status(code).json({ error: clientMessage });
     }
   }
 );

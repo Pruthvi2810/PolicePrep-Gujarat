@@ -887,7 +887,8 @@ object SeedCatalog {
                 "Subject & Topic-wise Difficulty Drills",
                 "Unlimited Gemini AI Doubt Solver + Photo OCR",
                 "Premium PDF Notes & Full Leaderboard"
-            )
+            ),
+            playProductId = "gpa_pro_monthly"
         ),
         SubscriptionPlan(
             id = "quarterly",
@@ -902,7 +903,8 @@ object SeedCatalog {
                 "Previous Year Official Papers + Keys",
                 "AI Physical Fitness Training Plans",
                 "Priority Community Doubt Rooms"
-            )
+            ),
+            playProductId = "gpa_pro_quarterly"
         ),
         SubscriptionPlan(
             id = "yearly",
@@ -917,7 +919,8 @@ object SeedCatalog {
                 "Offline-Ready Study Material Summaries",
                 "Unlimited AI Image Question Solver",
                 "100% Mock Test & Analytics Archive"
-            )
+            ),
+            playProductId = "gpa_pro_yearly"
         )
     )
 

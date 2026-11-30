@@ -1,14 +1,21 @@
 package com.example
 
 import com.example.core.LocalAccountProfile
+import com.example.core.MediaAttachmentUtils
+import com.example.data.PaymentCallbackBridge
 import com.example.data.RazorpayCheckoutOutcome
+import com.example.data.RazorpayTokenValidator
 import com.example.data.SeedCatalog
 import com.example.model.AdminPrivilegeCheck
+import com.example.model.AppFeatureCatalog
+import com.example.model.FirestoreSubscriptionPack
 import com.example.model.FitnessLog
 import com.example.model.LeaderboardEntry
 import com.example.model.PaymentOrder
 import com.example.model.TargetExam
 import com.example.model.TestAttempt
+import com.example.model.UserGrowthStats
+import com.example.model.UserProfile
 import com.example.model.aggregateToppersStandings
 import com.example.notifications.AcademyNotificationHelper
 import com.example.ui.components.TimerUrgency
@@ -117,6 +124,37 @@ class ExampleUnitTest {
             signature = "sig_xyz"
         )
         assertEquals("order_test123", success.orderId)
+
+        val validSig = "A".repeat(64)
+        val validToken = RazorpayTokenValidator.validateSuccessToken(
+            orderId = "order_test123",
+            paymentId = "pay_abc999",
+            signature = validSig,
+            expectedOrderId = "order_test123"
+        )
+        assertTrue(validToken.isSuccess)
+        assertEquals("a".repeat(64), validToken.getOrThrow().signature)
+
+        val mismatchedOrder = RazorpayTokenValidator.validateSuccessToken(
+            orderId = "order_other999",
+            paymentId = "pay_abc999",
+            signature = validSig,
+            expectedOrderId = "order_test123"
+        )
+        assertTrue(mismatchedOrder.isFailure)
+
+        val badSignature = RazorpayTokenValidator.validateSuccessToken(
+            orderId = "order_test123",
+            paymentId = "pay_abc999",
+            signature = "not_hex_sig",
+            expectedOrderId = "order_test123"
+        )
+        assertTrue(badSignature.isFailure)
+
+        PaymentCallbackBridge.setPendingOrderId("order_pending_01")
+        assertEquals("order_pending_01", PaymentCallbackBridge.peekPendingOrderId())
+        assertEquals("order_pending_01", PaymentCallbackBridge.consumePendingOrderId())
+        assertEquals(null, PaymentCallbackBridge.peekPendingOrderId())
     }
 
     @Test
@@ -244,5 +282,110 @@ class ExampleUnitTest {
         assertEquals("38", formatPointsLabel(38.0))
         assertEquals("38.5", formatPointsLabel(38.5))
         assertEquals("38.75", formatPointsLabel(38.75))
+    }
+
+    @Test
+    fun userAccessAndBlocking_evaluatesPaidAndTempBlockStates() {
+        val nowMs = 1_750_000_000_000L
+        val activeFree = UserProfile(subscriptionTier = "free", manualPaidAccess = false, accountStatus = "active")
+        assertFalse(activeFree.isPaidSubscriber())
+        assertFalse(activeFree.isCurrentlyBlocked(nowMs))
+
+        val manualPaid = activeFree.copy(manualPaidAccess = true)
+        assertTrue(manualPaid.isPaidSubscriber())
+
+        val permBlocked = activeFree.copy(accountStatus = "blocked")
+        assertTrue(permBlocked.isCurrentlyBlocked(nowMs))
+
+        val futureTempBlocked = activeFree.copy(accountStatus = "temp_blocked", blockedUntilMs = nowMs + 60_000L)
+        assertTrue(futureTempBlocked.isCurrentlyBlocked(nowMs))
+
+        val expiredTempBlocked = activeFree.copy(accountStatus = "temp_blocked", blockedUntilMs = nowMs - 1_000L)
+        assertFalse(expiredTempBlocked.isCurrentlyBlocked(nowMs))
+    }
+
+    @Test
+    fun userGrowthStats_computesImprovingAndNeedsReviewTrends() {
+        val emptyStats = UserGrowthStats.compute(emptyList(), emptyList())
+        assertEquals(0, emptyStats.totalTests)
+        assertEquals("No Tests Yet", emptyStats.growthTrendLabel)
+
+        val improving = UserGrowthStats.compute(
+            attempts = listOf(
+                TestAttempt(id = "t1", obtainedMarks = 10.0, accuracyPercent = 60.0, createdAt = Timestamp(Date(1_000_000L))),
+                TestAttempt(id = "t2", obtainedMarks = 16.0, accuracyPercent = 85.0, createdAt = Timestamp(Date(2_000_000L)))
+            ),
+            fitnessLogs = listOf(FitnessLog(id = "f1"))
+        )
+        assertEquals(2, improving.totalTests)
+        assertEquals(13.0, improving.avgScore, 0.001)
+        assertEquals(16.0, improving.bestScore, 0.001)
+        assertEquals(1, improving.fitnessSessionsCount)
+        assertTrue(improving.growthTrendLabel.contains("Improving"))
+
+        val declining = UserGrowthStats.compute(
+            attempts = listOf(
+                TestAttempt(id = "t1", obtainedMarks = 18.0, accuracyPercent = 90.0, createdAt = Timestamp(Date(1_000_000L))),
+                TestAttempt(id = "t2", obtainedMarks = 12.0, accuracyPercent = 65.0, createdAt = Timestamp(Date(2_000_000L)))
+            ),
+            fitnessLogs = emptyList()
+        )
+        assertTrue(declining.growthTrendLabel.contains("Needs Review"))
+    }
+
+    @Test
+    fun subscriptionPackCatalog_andMediaHttpsSanitization_behaveSafely() {
+        val customPack = FirestoreSubscriptionPack(
+            id = "topic_pack",
+            nameEn = "Topic Booster",
+            priceInr = 99,
+            featureKeys = listOf(AppFeatureCatalog.FEATURE_TOPIC_DRILLS, AppFeatureCatalog.FEATURE_SOLUTION_MEDIA),
+            active = true
+        )
+        val subscriberFeatures = AppFeatureCatalog.resolveActiveFeatures(
+            profile = UserProfile(subscriptionTier = "topic_pack"),
+            packs = listOf(customPack),
+            isAdmin = false
+        )
+        assertEquals(
+            setOf(AppFeatureCatalog.FEATURE_TOPIC_DRILLS, AppFeatureCatalog.FEATURE_SOLUTION_MEDIA),
+            subscriberFeatures
+        )
+
+        val manuallyAssignedCustomPack = AppFeatureCatalog.resolveActiveFeatures(
+            profile = UserProfile(subscriptionTier = "topic_pack", manualPaidAccess = true),
+            packs = listOf(customPack),
+            isAdmin = false
+        )
+        assertEquals(
+            setOf(AppFeatureCatalog.FEATURE_TOPIC_DRILLS, AppFeatureCatalog.FEATURE_SOLUTION_MEDIA),
+            manuallyAssignedCustomPack
+        )
+
+        val vipWithoutCustomPack = AppFeatureCatalog.resolveActiveFeatures(
+            profile = UserProfile(subscriptionTier = "free", manualPaidAccess = true),
+            packs = listOf(customPack),
+            isAdmin = false
+        )
+        assertEquals(AppFeatureCatalog.allFeatureKeys, vipWithoutCustomPack)
+
+        val freeFeatures = AppFeatureCatalog.resolveActiveFeatures(
+            profile = UserProfile(subscriptionTier = "free"),
+            packs = listOf(customPack),
+            isAdmin = false
+        )
+        assertTrue(freeFeatures.isEmpty())
+
+        val adminFeatures = AppFeatureCatalog.resolveActiveFeatures(
+            profile = UserProfile(subscriptionTier = "free"),
+            packs = listOf(customPack),
+            isAdmin = true
+        )
+        assertEquals(AppFeatureCatalog.allFeatureKeys, adminFeatures)
+
+        assertEquals("https://ojas.gujarat.gov.in/guide.pdf", MediaAttachmentUtils.sanitizeHttpsUrl("  HTTPS://ojas.gujarat.gov.in/guide.pdf "))
+        assertEquals("", MediaAttachmentUtils.sanitizeHttpsUrl("http://insecure.example.com"))
+        assertEquals("", MediaAttachmentUtils.sanitizeHttpsUrl("javascript:alert(1)"))
+        assertEquals("", MediaAttachmentUtils.sanitizeHttpsUrl("https://bad url with spaces.com"))
     }
 }

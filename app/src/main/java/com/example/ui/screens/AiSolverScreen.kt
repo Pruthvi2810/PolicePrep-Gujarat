@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -56,6 +57,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.AppLanguage
 import com.example.core.localized
@@ -70,6 +72,7 @@ fun AiSolverScreen(
     history: List<AiConversation>,
     queriesToday: Long,
     isPremium: Boolean,
+    hasPhotoOcrAccess: Boolean = true,
     onSolveDoubt: (String, String, Bitmap?) -> Unit
 ) {
     val context = LocalContext.current
@@ -92,13 +95,36 @@ fun AiSolverScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             selectedBitmap = try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val rawBitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     val src = ImageDecoder.createSource(context.contentResolver, uri)
-                    ImageDecoder.decodeBitmap(src)
+                    ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        val maxSide = maxOf(info.size.width, info.size.height)
+                        if (maxSide > 1024) {
+                            val scale = 1024f / maxSide.toFloat()
+                            decoder.setTargetSize(
+                                (info.size.width * scale).toInt().coerceAtLeast(1),
+                                (info.size.height * scale).toInt().coerceAtLeast(1)
+                            )
+                        }
+                    }
                 } else {
                     @Suppress("DEPRECATION")
-                    MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+                    val bmp = MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+                    val maxSide = maxOf(bmp.width, bmp.height)
+                    if (maxSide > 1024) {
+                        val scale = 1024f / maxSide.toFloat()
+                        Bitmap.createScaledBitmap(
+                            bmp,
+                            (bmp.width * scale).toInt().coerceAtLeast(1),
+                            (bmp.height * scale).toInt().coerceAtLeast(1),
+                            true
+                        )
+                    } else {
+                        bmp
+                    }
                 }
+                rawBitmap
             } catch (_: Exception) {
                 null
             }
@@ -113,10 +139,13 @@ fun AiSolverScreen(
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = SaffronPrimary)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
@@ -131,6 +160,8 @@ fun AiSolverScreen(
                     Text(
                         text = if (isPremium) "PRO UNLIMITED" else "Today: $queriesToday / 5",
                         style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                 }
@@ -204,29 +235,51 @@ fun AiSolverScreen(
                     ) {
                         OutlinedButton(
                             onClick = {
-                                photoPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
+                                if (hasPhotoOcrAccess) {
+                                    photoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
                             },
-                            modifier = Modifier.weight(1f).height(48.dp)
+                            enabled = hasPhotoOcrAccess,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("photo_ocr_button")
                         ) {
                             Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(localized(language, "Photo OCR", "ફોટો અપલોડ"))
+                            Text(
+                                text = if (hasPhotoOcrAccess) {
+                                    localized(language, "Photo OCR", "ફોટો અપલોડ")
+                                } else {
+                                    "OCR (Pro)"
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
 
                         Button(
                             onClick = { onSolveDoubt(questionInput, selectedSubject, selectedBitmap) },
                             enabled = aiState !is AiStreamState.Loading && aiState !is AiStreamState.Streaming,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = SaffronPrimary, contentColor = Color.White),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("solve_doubt_button")
                         ) {
                             Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(localized(language, "Solve Now", "ઉકેલ મેળવો"))
+                            Text(
+                                text = localized(language, "Solve Now", "ઉકેલ મેળવો"),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }

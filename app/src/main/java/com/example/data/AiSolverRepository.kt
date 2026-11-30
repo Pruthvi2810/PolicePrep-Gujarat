@@ -5,20 +5,45 @@ import android.util.Log
 import com.example.core.AppLanguage
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withTimeout
 
 private const val TAG = "AiSolverRepo"
+private const val PRIMARY_STREAM_TIMEOUT_MS = 35_000L
+private const val FALLBACK_UNARY_TIMEOUT_MS = 25_000L
 
 class AiSolverRepository {
 
-    private val model by lazy {
-        Firebase.ai.generativeModel("gemini-3.8-flash")
+    private val solverGenerationConfig by lazy {
+        generationConfig {
+            temperature = 0.4f
+            maxOutputTokens = 2048
+        }
+    }
+
+    private val primaryModel by lazy {
+        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+            modelName = "gemini-3.8-flash",
+            generationConfig = solverGenerationConfig
+        )
+    }
+
+    private val fallbackModel by lazy {
+        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = solverGenerationConfig
+        )
     }
 
     fun solveQuestionStream(
@@ -59,17 +84,8 @@ class AiSolverRepository {
             }
         }
 
-        val accumulated = StringBuilder()
-        withTimeout(60_000L) {
-            model.generateContentStream(promptContent).collect { chunk ->
-                val text = chunk.text.orEmpty()
-                if (text.isNotEmpty()) {
-                    accumulated.append(text)
-                    emit(accumulated.toString())
-                }
-            }
-        }
-        if (accumulated.isBlank()) {
+        val generated = streamWithUnaryFallback(promptContent)
+        if (generated.isBlank()) {
             throw IllegalStateException("Gemini returned an empty response. Please rephrase your question.")
         }
     }.catch { error ->
@@ -78,7 +94,7 @@ class AiSolverRepository {
         }
         Log.e(TAG, "AI doubt solving failed", error)
         throw error
-    }
+    }.flowOn(Dispatchers.IO)
 
     fun generateFitnessPlanStream(
         targetExam: String,
@@ -107,17 +123,9 @@ class AiSolverRepository {
             5. Safety Warning: Remind the candidate never to ignore sharp pain, shin splints, dizziness, or injury, and state clearly that this is general fitness education, not medical advice.
         """.trimIndent()
 
-        val accumulated = StringBuilder()
-        withTimeout(60_000L) {
-            model.generateContentStream(prompt).collect { chunk ->
-                val text = chunk.text.orEmpty()
-                if (text.isNotEmpty()) {
-                    accumulated.append(text)
-                    emit(accumulated.toString())
-                }
-            }
-        }
-        if (accumulated.isBlank()) {
+        val promptContent = content { text(prompt) }
+        val generated = streamWithUnaryFallback(promptContent)
+        if (generated.isBlank()) {
             throw IllegalStateException("Could not generate fitness plan.")
         }
     }.catch { error ->
@@ -126,5 +134,49 @@ class AiSolverRepository {
         }
         Log.e(TAG, "AI fitness guidance failed", error)
         throw error
+    }.flowOn(Dispatchers.IO)
+
+    /**
+     * Streams from the primary model (`gemini-3.8-flash`) first. If the streaming SSE transport
+     * stalls without emitting any chunks before [PRIMARY_STREAM_TIMEOUT_MS], falls back to a fast
+     * unary `generateContent` call on `gemini-3.5-flash-lite` so proxied or slow mobile networks
+     * still receive a verified Gemini response within the 60s budget.
+     */
+    private suspend fun FlowCollector<String>.streamWithUnaryFallback(promptContent: Content): String {
+        val accumulated = StringBuilder()
+        var primaryTimedOut = false
+
+        try {
+            withTimeout(PRIMARY_STREAM_TIMEOUT_MS) {
+                primaryModel.generateContentStream(promptContent).collect { chunk ->
+                    val text = chunk.text.orEmpty()
+                    if (text.isNotEmpty()) {
+                        accumulated.append(text)
+                        emit(accumulated.toString())
+                    }
+                }
+            }
+        } catch (e: TimeoutCancellationException) {
+            if (accumulated.isNotBlank()) {
+                return accumulated.toString()
+            }
+            primaryTimedOut = true
+            Log.w(TAG, "Primary AI stream timed out before first chunk; trying fast unary fallback.", e)
+        } catch (e: CancellationException) {
+            throw e
+        }
+
+        if (accumulated.isBlank() && primaryTimedOut) {
+            val fallbackResponse = withTimeout(FALLBACK_UNARY_TIMEOUT_MS) {
+                fallbackModel.generateContent(promptContent)
+            }
+            val fallbackText = fallbackResponse.text.orEmpty()
+            if (fallbackText.isNotBlank()) {
+                accumulated.append(fallbackText)
+                emit(accumulated.toString())
+            }
+        }
+
+        return accumulated.toString()
     }
 }

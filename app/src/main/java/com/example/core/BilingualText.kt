@@ -29,7 +29,7 @@ object AppCopy {
         hi = "स्वतंत्र परीक्षा तैयारी मंच। गुजरात पुलिस, गुजरात सरकार या आपातकालीन 112 से संबद्ध नहीं है।"
     )
 
-    fun navHome(lang: AppLanguage) = localized(lang, "Dashboard", "ડેશબોર્ડ", "डैशबोर्ड")
+    fun navHome(lang: AppLanguage) = localized(lang, "Home", "હોમ", "होम")
     fun navTests(lang: AppLanguage) = localized(lang, "Tests", "પરીક્ષા", "परीक्षा")
     fun navAi(lang: AppLanguage) = localized(lang, "AI Solver", "AI સોલ્વર", "AI सॉल्वर")
     fun navFitness(lang: AppLanguage) = localized(lang, "Fitness", "ફિટનેસ", "फिटनेस")

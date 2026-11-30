@@ -21,6 +21,12 @@
         "dailyGoalMinutes": { "type": "integer" },
         "todayStudyMinutes": { "type": "integer" },
         "aiQueriesToday": { "type": "integer" },
+        "accountStatus": { "type": "string", "enum": ["active", "temp_blocked", "blocked"] },
+        "blockedUntilMs": { "type": "integer" },
+        "blockReason": { "type": "string" },
+        "manualPaidAccess": { "type": "boolean" },
+        "grantedTestIds": { "type": "array", "items": { "type": "string" } },
+        "adminCreated": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Must be FieldValue.serverTimestamp()." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Must be FieldValue.serverTimestamp()." }
       },
@@ -126,6 +132,7 @@
         "category": { "type": "string", "enum": ["DEMO", "TOPIC", "SUBJECT", "FULL_MOCK", "PYQ"] },
         "examType": { "type": "string", "enum": ["PSI", "LRD", "JAIL_SEPOY", "GPSC", "GSSSB"] },
         "subject": { "type": "string" },
+        "topic": { "type": "string" },
         "difficulty": { "type": "string", "enum": ["Easy", "Medium", "Hard"] },
         "durationMinutes": { "type": "integer" },
         "totalMarks": { "type": "number" },
@@ -150,12 +157,17 @@
         "topic": { "type": "string" },
         "questionEn": { "type": "string" },
         "questionGu": { "type": "string" },
+        "questionImageData": { "type": "string" },
         "optionsEn": { "type": "array", "items": { "type": "string" } },
         "optionsGu": { "type": "array", "items": { "type": "string" } },
         "correctIndices": { "type": "array", "items": { "type": "integer" } },
         "multiSelect": { "type": "boolean" },
         "explanationEn": { "type": "string" },
         "explanationGu": { "type": "string" },
+        "solutionImageData": { "type": "string" },
+        "solutionPdfUrl": { "type": "string" },
+        "solutionPdfName": { "type": "string" },
+        "solutionLinkUrl": { "type": "string" },
         "published": { "type": "boolean" },
         "createdBy": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -356,6 +368,43 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["title", "body", "category", "targetRoute", "targetAudience", "priority", "published", "createdBy", "createdByUsername", "createdAt", "updatedAt"]
+    },
+    "SubscriptionPack": {
+      "title": "SubscriptionPack",
+      "description": "Admin-managed subscription pack and enabled app-wide feature keys under /subscription_plans/{planId}.",
+      "type": "object",
+      "properties": {
+        "nameEn": { "type": "string" },
+        "nameGu": { "type": "string" },
+        "priceInr": { "type": "integer" },
+        "originalPriceInr": { "type": "integer" },
+        "durationDays": { "type": "integer" },
+        "durationLabel": { "type": "string" },
+        "badge": { "type": "string" },
+        "featureKeys": { "type": "array", "items": { "type": "string" } },
+        "customFeatures": { "type": "array", "items": { "type": "string" } },
+        "active": { "type": "boolean" },
+        "playProductId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["nameEn", "priceInr", "durationDays", "durationLabel", "featureKeys", "active", "createdAt", "updatedAt"]
+    },
+    "AdminDirectMessage": {
+      "title": "AdminDirectMessage",
+      "description": "Direct admin-to-student message thread under /users/{userId}/admin_messages/{messageId}.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "senderId": { "type": "string" },
+        "senderRole": { "type": "string", "enum": ["admin", "student"] },
+        "senderName": { "type": "string" },
+        "text": { "type": "string" },
+        "readByUser": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "senderId", "senderRole", "senderName", "text", "readByUser", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -366,6 +415,10 @@
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
       "description": "Owner-only PII profile fields."
+    },
+    "/users/{userId}/admin_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AdminDirectMessage" },
+      "description": "Direct in-app messages between Super Admin and a student."
     },
     "/users/{userId}/test_attempts/{attemptId}": {
       "schema": { "$ref": "#/entities/TestAttempt" },
@@ -434,6 +487,10 @@
     "/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/AcademyNotification" },
       "description": "Admin-broadcast custom notifications delivered to all app users."
+    },
+    "/subscription_plans/{planId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPack" },
+      "description": "Admin-configured subscription packs and app-wide feature entitlements."
     }
   }
 }

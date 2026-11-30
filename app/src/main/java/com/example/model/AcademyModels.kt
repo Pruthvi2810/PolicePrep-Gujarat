@@ -53,9 +53,27 @@ data class UserProfile(
     val dailyGoalMinutes: Long = 60L,
     val todayStudyMinutes: Long = 25L,
     val aiQueriesToday: Long = 0L,
+    val accountStatus: String = "active",
+    val blockedUntilMs: Long = 0L,
+    val blockReason: String = "",
+    val manualPaidAccess: Boolean = false,
+    val grantedTestIds: List<String> = emptyList(),
+    val adminCreated: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
-)
+) {
+    @Exclude
+    fun isCurrentlyBlocked(nowMs: Long = System.currentTimeMillis()): Boolean =
+        when (accountStatus) {
+            "blocked" -> true
+            "temp_blocked" -> blockedUntilMs == 0L || blockedUntilMs > nowMs
+            else -> false
+        }
+
+    @Exclude
+    fun isPaidSubscriber(): Boolean =
+        manualPaidAccess || subscriptionTier.lowercase() != "free"
+}
 
 @Keep
 @IgnoreExtraProperties
@@ -83,6 +101,7 @@ data class ExamTestRecord(
     val category: String = "DEMO",
     val examType: String = "PSI",
     val subject: String = "General Knowledge",
+    val topic: String = "",
     val difficulty: String = "Medium",
     val durationMinutes: Long = 15L,
     val totalMarks: Double = 20.0,
@@ -105,12 +124,17 @@ data class ExamQuestion(
     val topic: String = "",
     val questionEn: String = "",
     val questionGu: String = "",
+    val questionImageData: String = "",
     val optionsEn: List<String> = emptyList(),
     val optionsGu: List<String> = emptyList(),
     val correctIndices: List<Int> = emptyList(),
     val multiSelect: Boolean = false,
     val explanationEn: String = "",
     val explanationGu: String = "",
+    val solutionImageData: String = "",
+    val solutionPdfUrl: String = "",
+    val solutionPdfName: String = "",
+    val solutionLinkUrl: String = "",
     val published: Boolean = true,
     val createdBy: String = "academy",
     @ServerTimestamp val createdAt: Timestamp? = null,
@@ -359,7 +383,8 @@ data class SubscriptionPlan(
     val originalPriceInr: Int,
     val durationLabel: String,
     val badge: String?,
-    val features: List<String>
+    val features: List<String>,
+    val playProductId: String = ""
 )
 
 data class CommunityRoom(
@@ -483,4 +508,194 @@ data class AcademyNotification(
     val createdByUsername: String = "Academy Admin",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+data class AppFeatureDefinition(
+    val key: String,
+    val label: String,
+    val shortSummary: String
+)
+
+object AppFeatureCatalog {
+    const val FEATURE_ALL_MOCK_TESTS = "all_mock_tests"
+    const val FEATURE_TOPIC_DRILLS = "topic_drills"
+    const val FEATURE_UNLIMITED_AI = "unlimited_ai_solver"
+    const val FEATURE_PHOTO_OCR = "photo_ocr_solver"
+    const val FEATURE_SOLUTION_MEDIA = "solution_media_pdfs"
+    const val FEATURE_FULL_LEADERBOARD = "full_leaderboard"
+
+    val allFeatures: List<AppFeatureDefinition> = listOf(
+        AppFeatureDefinition(
+            key = FEATURE_ALL_MOCK_TESTS,
+            label = "All Paid Test Series & Full Mocks",
+            shortSummary = "Unlocks PSI, LRD, Jail Sepoy & GPSC paid test series"
+        ),
+        AppFeatureDefinition(
+            key = FEATURE_TOPIC_DRILLS,
+            label = "Topic-Wise Syllabus Drills",
+            shortSummary = "Unlocks topic-wise paid tests and drills"
+        ),
+        AppFeatureDefinition(
+            key = FEATURE_UNLIMITED_AI,
+            label = "Unlimited AI Doubt Solver",
+            shortSummary = "Removes the 5/day AI Doubt Solver cap"
+        ),
+        AppFeatureDefinition(
+            key = FEATURE_PHOTO_OCR,
+            label = "AI Photo OCR Question Solver",
+            shortSummary = "Enables camera/gallery OCR question solving"
+        ),
+        AppFeatureDefinition(
+            key = FEATURE_SOLUTION_MEDIA,
+            label = "Solution Photos, PDFs & Links",
+            shortSummary = "Unlocks attached solution PDFs, diagrams & study links"
+        ),
+        AppFeatureDefinition(
+            key = FEATURE_FULL_LEADERBOARD,
+            label = "Full District & Toppers Analytics",
+            shortSummary = "Full district ranking insights & toppers breakdown"
+        )
+    )
+
+    val allFeatureKeys: Set<String> = allFeatures.map { it.key }.toSet()
+
+    fun labelForKey(key: String): String =
+        allFeatures.firstOrNull { it.key == key }?.label ?: key
+
+    fun resolveActiveFeatures(
+        profile: UserProfile?,
+        packs: List<FirestoreSubscriptionPack>,
+        isAdmin: Boolean
+    ): Set<String> {
+        if (isAdmin) return allFeatureKeys
+        if (profile == null) return emptySet()
+
+        val tier = profile.subscriptionTier.trim().lowercase()
+        val matchedPack = if (tier.isNotBlank() && tier != "free") {
+            packs.firstOrNull { it.active && it.id.equals(tier, ignoreCase = true) }
+        } else {
+            null
+        }
+        return when {
+            matchedPack != null -> matchedPack.featureKeys.toSet()
+            profile.manualPaidAccess -> allFeatureKeys
+            tier.isNotBlank() && tier != "free" -> allFeatureKeys
+            else -> emptySet()
+        }
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class FirestoreSubscriptionPack(
+    @DocumentId val id: String = "",
+    val nameEn: String = "",
+    val nameGu: String = "",
+    val priceInr: Int = 199,
+    val originalPriceInr: Int = 399,
+    val durationDays: Int = 30,
+    val durationLabel: String = "30 Days",
+    val badge: String = "",
+    val featureKeys: List<String> = emptyList(),
+    val customFeatures: List<String> = emptyList(),
+    val active: Boolean = true,
+    val playProductId: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    @Exclude
+    fun toSubscriptionPlan(): SubscriptionPlan {
+        val mappedFeatures = buildList {
+            featureKeys.forEach { key -> add(AppFeatureCatalog.labelForKey(key)) }
+            customFeatures.forEach { if (it.isNotBlank()) add(it) }
+        }
+        return SubscriptionPlan(
+            id = id,
+            nameEn = nameEn,
+            nameGu = nameGu.ifBlank { nameEn },
+            priceInr = priceInr,
+            originalPriceInr = originalPriceInr.coerceAtLeast(priceInr),
+            durationLabel = durationLabel.ifBlank { "$durationDays Days" },
+            badge = badge.takeIf { it.isNotBlank() },
+            features = mappedFeatures.ifEmpty { listOf("Full Academy Access") },
+            playProductId = playProductId
+        )
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class AdminDirectMessage(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val senderId: String = "",
+    val senderRole: String = "admin",
+    val senderName: String = "Academy Admin",
+    val text: String = "",
+    val readByUser: Boolean = false,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+data class UserGrowthStats(
+    val totalTests: Int = 0,
+    val avgScore: Double = 0.0,
+    val bestScore: Double = 0.0,
+    val avgAccuracy: Double = 0.0,
+    val growthDeltaScore: Double = 0.0,
+    val growthTrendLabel: String = "Stable",
+    val fitnessSessionsCount: Int = 0
+) {
+    companion object {
+        fun compute(attempts: List<TestAttempt>, fitnessLogs: List<FitnessLog>): UserGrowthStats {
+            if (attempts.isEmpty()) {
+                return UserGrowthStats(
+                    totalTests = 0,
+                    avgScore = 0.0,
+                    bestScore = 0.0,
+                    avgAccuracy = 0.0,
+                    growthDeltaScore = 0.0,
+                    growthTrendLabel = if (fitnessLogs.isNotEmpty()) "Active on Ground" else "No Tests Yet",
+                    fitnessSessionsCount = fitnessLogs.size
+                )
+            }
+            val chronological = attempts.sortedBy { it.createdAt?.seconds ?: 0L }
+            val avg = chronological.map { it.obtainedMarks }.average()
+            val best = chronological.maxOfOrNull { it.obtainedMarks } ?: 0.0
+            val avgAcc = chronological.map { it.accuracyPercent }.average().coerceIn(0.0, 100.0)
+            val delta = if (chronological.size >= 2) {
+                val mid = chronological.size / 2
+                val earlierAvg = chronological.take(mid).map { it.obtainedMarks }.average()
+                val recentAvg = chronological.drop(mid).map { it.obtainedMarks }.average()
+                recentAvg - earlierAvg
+            } else {
+                0.0
+            }
+            val label = when {
+                chronological.size < 2 -> "Baseline"
+                delta >= 0.5 -> "+${String.format("%.1f", delta)} Improving"
+                delta <= -0.5 -> "${String.format("%.1f", delta)} Needs Review"
+                else -> "Steady"
+            }
+            return UserGrowthStats(
+                totalTests = chronological.size,
+                avgScore = avg,
+                bestScore = best,
+                avgAccuracy = avgAcc,
+                growthDeltaScore = delta,
+                growthTrendLabel = label,
+                fitnessSessionsCount = fitnessLogs.size
+            )
+        }
+    }
+}
+
+data class AdminUserDetail(
+    val user: UserProfile,
+    val privateInfo: UserPrivateInfo? = null,
+    val attempts: List<TestAttempt> = emptyList(),
+    val fitnessLogs: List<FitnessLog> = emptyList(),
+    val growth: UserGrowthStats = UserGrowthStats(),
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null
 )

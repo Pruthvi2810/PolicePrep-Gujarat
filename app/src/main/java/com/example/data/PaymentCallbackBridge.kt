@@ -19,8 +19,33 @@ sealed interface RazorpayCheckoutOutcome {
 }
 
 object PaymentCallbackBridge {
+    private val lock = Any()
+
+    @Volatile
+    private var pendingOrderId: String? = null
+
     private val _outcomes = MutableSharedFlow<RazorpayCheckoutOutcome>(extraBufferCapacity = 4)
     val outcomes: SharedFlow<RazorpayCheckoutOutcome> = _outcomes.asSharedFlow()
+
+    fun setPendingOrderId(orderId: String?) {
+        synchronized(lock) {
+            pendingOrderId = orderId?.trim()?.takeIf { it.isNotBlank() }
+        }
+    }
+
+    fun peekPendingOrderId(): String? = synchronized(lock) { pendingOrderId }
+
+    fun consumePendingOrderId(): String? = synchronized(lock) {
+        val current = pendingOrderId
+        pendingOrderId = null
+        current
+    }
+
+    fun clearPendingOrderId() {
+        synchronized(lock) {
+            pendingOrderId = null
+        }
+    }
 
     fun emitSuccess(paymentId: String, orderId: String, signature: String) {
         _outcomes.tryEmit(

@@ -66,8 +66,11 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -80,15 +83,18 @@ import com.example.core.UserPrefsState
 import com.example.core.configureAppCheck
 import com.example.data.AcademyRepository
 import com.example.data.AiSolverRepository
-import com.example.data.PaymentCallbackBridge
+import com.example.data.PaymentService
+import com.example.data.PlayBillingManager
 import com.example.data.SeedCatalog
 import com.example.data.attemptAutoSignIn
 import com.example.data.signOut
 import com.example.model.AdminAuthState
+import com.example.model.AdminDirectMessage
+import com.example.model.AppFeatureCatalog
+import com.example.model.UserProfile
 import com.example.notifications.AcademyNotificationHelper
 import com.example.ui.components.AnimatedLaunchExperience
 import com.example.ui.screens.AdminLoginScreen
-import com.example.ui.screens.AdminPanelScreen
 import com.example.ui.screens.AiSolverScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CommunityAndLeaderboardScreen
@@ -102,6 +108,7 @@ import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.RecruitmentsScreen
 import com.example.ui.screens.SavedResourcesScreen
 import com.example.ui.screens.SubscriptionPlansScreen
+import com.example.ui.screens.SuperAdminConsoleScreen
 import com.example.ui.screens.SyllabusScreen
 import com.example.ui.screens.TestCategoriesScreen
 import com.example.ui.screens.TestResultScreen
@@ -121,6 +128,7 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
     private val pendingNotificationRoute = MutableStateFlow<String?>(null)
+    private val paymentCallbackHandler = PaymentService.createCallbackHandler()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -168,19 +176,11 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
     }
 
     override fun onPaymentSuccess(razorpayPaymentId: String?, paymentData: PaymentData?) {
-        PaymentCallbackBridge.emitSuccess(
-            paymentId = razorpayPaymentId ?: paymentData?.paymentId.orEmpty(),
-            orderId = paymentData?.orderId.orEmpty(),
-            signature = paymentData?.signature.orEmpty()
-        )
+        paymentCallbackHandler.onPaymentSuccess(razorpayPaymentId, paymentData)
     }
 
     override fun onPaymentError(code: Int, description: String?, paymentData: PaymentData?) {
-        PaymentCallbackBridge.emitFailure(
-            code = code,
-            description = description.orEmpty(),
-            orderId = paymentData?.orderId
-        )
+        paymentCallbackHandler.onPaymentError(code, description, paymentData)
     }
 }
 
@@ -370,7 +370,8 @@ fun AppNavigation(
                                 currentUserDisplayName = user.displayName.orEmpty(),
                                 currentUserPhotoUrl = user.photoUrl?.toString().orEmpty(),
                                 initialLocalAccount = prefsState.localAccount,
-                                offlineCache = OfflineResourceCache(app)
+                                offlineCache = OfflineResourceCache(app),
+                                playBillingManager = PlayBillingManager(app)
                             )
                         }
                     }
@@ -451,8 +452,24 @@ private fun AuthenticatedAcademyShell(
     val isSavingProfile by viewModel.isSavingProfile.collectAsStateWithLifecycle()
     val paymentOrdersState by viewModel.paymentOrders.collectAsStateWithLifecycle()
     val checkoutState by viewModel.checkoutState.collectAsStateWithLifecycle()
+    val playCatalogState by viewModel.playCatalogState.collectAsStateWithLifecycle()
     val offlineSnapshot by viewModel.offlineCacheSnapshot.collectAsStateWithLifecycle()
     val isOnline by viewModel.isDeviceOnline.collectAsStateWithLifecycle()
+    val effectivePlans by viewModel.effectiveSubscriptionPlans.collectAsStateWithLifecycle()
+    val subscriptionPacks by viewModel.subscriptionPacks.collectAsStateWithLifecycle()
+    val activeFeatures by viewModel.activePackFeatures.collectAsStateWithLifecycle()
+    val userDirectMessages by viewModel.userDirectMessages.collectAsStateWithLifecycle()
+    val unreadDirectCount by viewModel.unreadDirectMessagesCount.collectAsStateWithLifecycle()
+    val adminUsers by viewModel.adminUsers.collectAsStateWithLifecycle()
+    val isLoadingAdminUsers by viewModel.isLoadingAdminUsers.collectAsStateWithLifecycle()
+    val selectedAdminUserDetail by viewModel.selectedAdminUserDetail.collectAsStateWithLifecycle()
+    val selectedAdminUserMessages by viewModel.selectedAdminUserMessages.collectAsStateWithLifecycle()
+    val adminAllTests by viewModel.adminAllTests.collectAsStateWithLifecycle()
+    val adminSelectedTestQuestions by viewModel.adminSelectedTestQuestions.collectAsStateWithLifecycle()
+    val isLoadingAdminTestQuestions by viewModel.isLoadingAdminTestQuestions.collectAsStateWithLifecycle()
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.restoreGooglePlayPurchases(userInitiated = false)
+    }
     val hostContext = LocalContext.current
     val hostActivity = hostContext as? Activity
     var notificationPromptedThisSession by remember { mutableStateOf(false) }
@@ -495,6 +512,7 @@ private fun AuthenticatedAcademyShell(
     val unreadNotificationsCount = remember(notifications, prefs.lastSeenNotificationMs) {
         notifications.count { (it.createdAt?.toDate()?.time ?: 0L) > prefs.lastSeenNotificationMs }
     }
+    val totalUnreadNotifications = unreadNotificationsCount + unreadDirectCount
 
     var currentTab by remember { mutableStateOf(TopDestination.DASHBOARD) }
     var secondaryRoute by remember {
@@ -642,8 +660,25 @@ private fun AuthenticatedAcademyShell(
     }
 
     val isExpandedWidth = LocalConfiguration.current.screenWidthDp >= 600
-    val isPremium = (profile?.subscriptionTier ?: "free") != "free"
+    val isPremium = viewModel.isAdminUser ||
+        (AppFeatureCatalog.FEATURE_ALL_MOCK_TESTS in activeFeatures)
+    val hasPhotoOcrAccess = viewModel.isAdminUser ||
+        profile?.isPaidSubscriber() != true ||
+        (AppFeatureCatalog.FEATURE_PHOTO_OCR in activeFeatures)
+    val hasFullLeaderboard = viewModel.isAdminUser ||
+        profile?.isPaidSubscriber() != true ||
+        (AppFeatureCatalog.FEATURE_FULL_LEADERBOARD in activeFeatures)
     val lang = prefs.language
+
+    if (profile != null && profile.isCurrentlyBlocked() && !viewModel.isAdminUser) {
+        BlockedAccountGateScreen(
+            profile = profile,
+            messages = userDirectMessages,
+            onSendAppeal = viewModel::sendStudentReplyToAdmin,
+            onSignOut = onSignOut
+        )
+        return
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -684,9 +719,9 @@ private fun AuthenticatedAcademyShell(
                         ) {
                             BadgedBox(
                                 badge = {
-                                    if (unreadNotificationsCount > 0) {
+                                    if (totalUnreadNotifications > 0) {
                                         Badge(modifier = Modifier.testTag("topbar_notifications_badge")) {
-                                            Text(if (unreadNotificationsCount > 9) "9+" else unreadNotificationsCount.toString())
+                                            Text(if (totalUnreadNotifications > 9) "9+" else totalUnreadNotifications.toString())
                                         }
                                     }
                                 }
@@ -748,35 +783,70 @@ private fun AuthenticatedAcademyShell(
                         selected = currentTab == TopDestination.DASHBOARD,
                         onClick = { currentTab = TopDestination.DASHBOARD },
                         icon = { Icon(Icons.Default.Home, contentDescription = AppCopy.navHome(lang)) },
-                        label = { Text(AppCopy.navHome(lang)) },
+                        label = {
+                            Text(
+                                text = AppCopy.navHome(lang),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         modifier = Modifier.testTag("nav_dashboard")
                     )
                     NavigationBarItem(
                         selected = currentTab == TopDestination.TESTS,
                         onClick = { currentTab = TopDestination.TESTS },
                         icon = { Icon(Icons.Default.Quiz, contentDescription = AppCopy.navTests(lang)) },
-                        label = { Text(AppCopy.navTests(lang)) },
+                        label = {
+                            Text(
+                                text = AppCopy.navTests(lang),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         modifier = Modifier.testTag("nav_tests")
                     )
                     NavigationBarItem(
                         selected = currentTab == TopDestination.AI_SOLVER,
                         onClick = { currentTab = TopDestination.AI_SOLVER },
                         icon = { Icon(Icons.Default.AutoAwesome, contentDescription = AppCopy.navAi(lang)) },
-                        label = { Text(AppCopy.navAi(lang)) },
+                        label = {
+                            Text(
+                                text = AppCopy.navAi(lang),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         modifier = Modifier.testTag("nav_ai")
                     )
                     NavigationBarItem(
                         selected = currentTab == TopDestination.FITNESS,
                         onClick = { currentTab = TopDestination.FITNESS },
                         icon = { Icon(Icons.Default.DirectionsRun, contentDescription = AppCopy.navFitness(lang)) },
-                        label = { Text(AppCopy.navFitness(lang)) },
+                        label = {
+                            Text(
+                                text = AppCopy.navFitness(lang),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         modifier = Modifier.testTag("nav_fitness")
                     )
                     NavigationBarItem(
                         selected = currentTab == TopDestination.MORE,
                         onClick = { currentTab = TopDestination.MORE },
                         icon = { Icon(Icons.Default.Apps, contentDescription = AppCopy.navMore(lang)) },
-                        label = { Text(AppCopy.navMore(lang)) },
+                        label = {
+                            Text(
+                                text = AppCopy.navMore(lang),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         modifier = Modifier.testTag("nav_more")
                     )
                 }
@@ -794,31 +864,31 @@ private fun AuthenticatedAcademyShell(
                         selected = currentTab == TopDestination.DASHBOARD,
                         onClick = { currentTab = TopDestination.DASHBOARD },
                         icon = { Icon(Icons.Default.Home, contentDescription = null) },
-                        label = { Text(AppCopy.navHome(lang)) }
+                        label = { Text(AppCopy.navHome(lang), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                     )
                     NavigationRailItem(
                         selected = currentTab == TopDestination.TESTS,
                         onClick = { currentTab = TopDestination.TESTS },
                         icon = { Icon(Icons.Default.Quiz, contentDescription = null) },
-                        label = { Text(AppCopy.navTests(lang)) }
+                        label = { Text(AppCopy.navTests(lang), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                     )
                     NavigationRailItem(
                         selected = currentTab == TopDestination.AI_SOLVER,
                         onClick = { currentTab = TopDestination.AI_SOLVER },
                         icon = { Icon(Icons.Default.AutoAwesome, contentDescription = null) },
-                        label = { Text(AppCopy.navAi(lang)) }
+                        label = { Text(AppCopy.navAi(lang), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                     )
                     NavigationRailItem(
                         selected = currentTab == TopDestination.FITNESS,
                         onClick = { currentTab = TopDestination.FITNESS },
                         icon = { Icon(Icons.Default.DirectionsRun, contentDescription = null) },
-                        label = { Text(AppCopy.navFitness(lang)) }
+                        label = { Text(AppCopy.navFitness(lang), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                     )
                     NavigationRailItem(
                         selected = currentTab == TopDestination.MORE,
                         onClick = { currentTab = TopDestination.MORE },
                         icon = { Icon(Icons.Default.Apps, contentDescription = null) },
-                        label = { Text(AppCopy.navMore(lang)) }
+                        label = { Text(AppCopy.navMore(lang), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                     )
                 }
             }
@@ -834,6 +904,9 @@ private fun AuthenticatedAcademyShell(
                             notificationsState = notificationsState,
                             lastSeenNotificationMs = prefs.lastSeenNotificationMs,
                             isGuestMode = viewModel.isGuestMode,
+                            directMessages = userDirectMessages,
+                            onSendDirectReply = viewModel::sendStudentReplyToAdmin,
+                            onMarkDirectMessagesRead = viewModel::markDirectMessagesRead,
                             onSignInClick = onExitGuestToAuth,
                             onMarkAllSeen = viewModel::markNotificationsSeen,
                             onNavigateRoute = { route ->
@@ -866,6 +939,7 @@ private fun AuthenticatedAcademyShell(
                             currentUserId = viewModel.currentUserId ?: profile?.userId ?: "guest",
                             currentUserDistrict = profile?.district.orEmpty(),
                             isGuestMode = viewModel.isGuestMode,
+                            hasFullAnalytics = hasFullLeaderboard,
                             onSelectExamFilter = viewModel::selectToppersExamFilter,
                             onStartMockTest = {
                                 secondaryRoute = SecondaryRoute.NONE
@@ -955,11 +1029,16 @@ private fun AuthenticatedAcademyShell(
                         SecondaryRoute.SUBSCRIPTION -> SubscriptionPlansScreen(
                             language = lang,
                             currentTier = profile?.subscriptionTier ?: "free",
+                            plans = effectivePlans,
                             isAuthenticated = viewModel.currentUserId != null,
                             isGatewayConfigured = viewModel.isPaymentGatewayConfigured,
+                            isBackendConfigured = viewModel.isBackendConfigured,
+                            playCatalogState = playCatalogState,
                             checkoutState = checkoutState,
                             paymentOrders = paymentOrders,
-                            onStartCheckout = { plan -> viewModel.startSubscriptionCheckout(hostActivity, plan) },
+                            onStartPlayCheckout = { plan -> viewModel.startGooglePlayCheckout(hostActivity, plan) },
+                            onStartRazorpayCheckout = { plan -> viewModel.startSubscriptionCheckout(hostActivity, plan) },
+                            onRestorePlayPurchases = { viewModel.restoreGooglePlayPurchases(userInitiated = true) },
                             onSignInRequired = onExitGuestToAuth,
                             onDismissCheckoutState = viewModel::dismissCheckoutState
                         )
@@ -968,14 +1047,34 @@ private fun AuthenticatedAcademyShell(
                                 viewModel.verifyAdminAccess()
                             }
                             when (adminAuthState) {
-                                is AdminAuthState.Authorized -> AdminPanelScreen(
+                                is AdminAuthState.Authorized -> SuperAdminConsoleScreen(
+                                    users = adminUsers,
+                                    isLoadingUsers = isLoadingAdminUsers,
+                                    selectedUserDetail = selectedAdminUserDetail,
+                                    selectedUserMessages = selectedAdminUserMessages,
+                                    subscriptionPacks = subscriptionPacks,
+                                    availablePlans = effectivePlans,
+                                    allTests = adminAllTests,
+                                    selectedTestQuestions = adminSelectedTestQuestions,
+                                    isLoadingTestQuestions = isLoadingAdminTestQuestions,
                                     reports = adminReports,
                                     auditLogs = adminAuditLogs,
                                     sentNotifications = adminNotifications,
                                     isSendingNotification = isSendingNotification,
                                     onLoadData = viewModel::loadAdminDashboardData,
+                                    onRefreshUsers = viewModel::loadAdminUsers,
+                                    onSelectUser = viewModel::selectAdminUser,
+                                    onCreateUser = viewModel::adminCreateUser,
+                                    onUpdateUserAccess = viewModel::adminUpdateUserAccess,
+                                    onDeleteUser = viewModel::adminDeleteUser,
+                                    onSendMessageToUser = viewModel::adminSendMessageToUser,
                                     onSeedDemoTest = viewModel::adminSeedDemoTestToFirestore,
-                                    onPublishTest = viewModel::adminPublishTest,
+                                    onPublishCustomTest = viewModel::adminPublishCustomTest,
+                                    onLoadTestQuestions = viewModel::adminLoadTestQuestionsForEdit,
+                                    onSaveQuestionAndSolution = viewModel::adminSaveQuestionAndSolution,
+                                    onSaveSubscriptionPack = viewModel::adminSaveSubscriptionPack,
+                                    onDeleteSubscriptionPack = viewModel::adminDeleteSubscriptionPack,
+                                    onImportDefaultPacks = viewModel::adminImportDefaultSubscriptionPacks,
                                     onPublishRecruitment = viewModel::adminPublishRecruitment,
                                     onResolveReport = viewModel::adminResolveReport,
                                     onSendCustomNotification = viewModel::adminSendCustomNotification,
@@ -1001,11 +1100,17 @@ private fun AuthenticatedAcademyShell(
                                         .map { it.questionId }
                                         .toSet()
                                 }
+                                val canViewSolutionMedia = viewModel.isAdminUser ||
+                                    (AppFeatureCatalog.FEATURE_SOLUTION_MEDIA in activeFeatures) ||
+                                    summary.bundle.meta.category == "DEMO" ||
+                                    !summary.bundle.meta.premium ||
+                                    (summary.bundle.meta.id in profile?.grantedTestIds.orEmpty())
                                 TestResultScreen(
                                     summary = summary,
                                     language = lang,
                                     candidateName = profile?.username ?: viewModel.currentUserDisplayName.ifBlank { "Cadet" },
                                     isGuestMode = viewModel.isGuestMode,
+                                    canViewSolutionMedia = canViewSolutionMedia,
                                     savedQuestionIds = resultSavedIds,
                                     onToggleBookmarkQuestion = { q ->
                                         viewModel.toggleQuestionBookmark(
@@ -1031,7 +1136,7 @@ private fun AuthenticatedAcademyShell(
                                     fitnessLogs = fitnessLogs,
                                     recruitments = recruitments,
                                     notifications = notifications,
-                                    unreadNotificationsCount = unreadNotificationsCount,
+                                    unreadNotificationsCount = totalUnreadNotifications,
                                     isGuestMode = viewModel.isGuestMode,
                                     onSignInClick = onExitGuestToAuth,
                                     onStartContinueLearning = { viewModel.startTest(SeedCatalog.demoTests.first()) },
@@ -1052,6 +1157,8 @@ private fun AuthenticatedAcademyShell(
                                     isPremiumUser = isPremium,
                                     remoteTests = remoteTests,
                                     savedQuestionsCount = savedQuestions.size,
+                                    unlockedTestIds = profile?.grantedTestIds.orEmpty().toSet(),
+                                    canAccessPaidTests = viewModel::canAccessTest,
                                     onStartTest = viewModel::startTest,
                                     onUpgradeClick = { secondaryRoute = SecondaryRoute.SUBSCRIPTION },
                                     onOpenSavedResources = { secondaryRoute = SecondaryRoute.SAVED }
@@ -1061,7 +1168,8 @@ private fun AuthenticatedAcademyShell(
                                     aiState = aiSolverState,
                                     history = aiHistory,
                                     queriesToday = profile?.aiQueriesToday ?: 0L,
-                                    isPremium = isPremium,
+                                    isPremium = viewModel.isAdminUser || (AppFeatureCatalog.FEATURE_UNLIMITED_AI in activeFeatures),
+                                    hasPhotoOcrAccess = hasPhotoOcrAccess,
                                     onSolveDoubt = viewModel::solveDoubt
                                 )
                                 TopDestination.FITNESS -> FitnessTrackerScreen(
@@ -1078,7 +1186,7 @@ private fun AuthenticatedAcademyShell(
                                     language = lang,
                                     isAdmin = viewModel.isAdminUser,
                                     savedResourcesCount = totalSavedCount,
-                                    unreadNotificationsCount = unreadNotificationsCount,
+                                    unreadNotificationsCount = totalUnreadNotifications,
                                     onOpenNotifications = { secondaryRoute = SecondaryRoute.NOTIFICATIONS },
                                     onOpenSyllabus = { secondaryRoute = SecondaryRoute.SYLLABUS },
                                     onOpenRecruitments = { secondaryRoute = SecondaryRoute.RECRUITMENTS },
@@ -1093,6 +1201,101 @@ private fun AuthenticatedAcademyShell(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BlockedAccountGateScreen(
+    profile: UserProfile,
+    messages: List<AdminDirectMessage>,
+    onSendAppeal: (String) -> Unit,
+    onSignOut: () -> Unit
+) {
+    var appealText by remember { mutableStateOf("") }
+    val dateFmt = remember { java.text.SimpleDateFormat("dd MMM yyyy, hh:mm a", java.util.Locale.US) }
+    val expiryLabel = if (profile.accountStatus == "temp_blocked" && profile.blockedUntilMs > 0L) {
+        dateFmt.format(java.util.Date(profile.blockedUntilMs))
+    } else {
+        null
+    }
+
+    androidx.compose.foundation.layout.Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp)
+            .testTag("blocked_account_gate_screen"),
+        verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        androidx.compose.material3.Card(
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(22.dp),
+            modifier = Modifier.widthIn(max = 520.dp)
+        ) {
+            androidx.compose.foundation.layout.Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = if (profile.accountStatus == "temp_blocked") {
+                        "Account Temporarily Blocked"
+                    } else {
+                        "Account Blocked by Admin"
+                    },
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.error
+                )
+                if (expiryLabel != null) {
+                    Text(
+                        text = "Blocked until: $expiryLabel",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+                if (profile.blockReason.isNotBlank()) {
+                    Text(
+                        text = "Reason: ${profile.blockReason}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (messages.isNotEmpty()) {
+                    val latest = messages.last()
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            text = "${latest.senderName}: ${latest.text}",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+                androidx.compose.material3.OutlinedTextField(
+                    value = appealText,
+                    onValueChange = { if (it.length <= 500) appealText = it },
+                    label = { Text("Message Super Admin") },
+                    modifier = Modifier.widthIn(min = 200.dp)
+                )
+                androidx.compose.material3.Button(
+                    onClick = {
+                        if (appealText.isNotBlank()) {
+                            onSendAppeal(appealText)
+                            appealText = ""
+                        }
+                    },
+                    enabled = appealText.isNotBlank(),
+                    modifier = Modifier.testTag("blocked_send_appeal_button")
+                ) {
+                    Text("Send Message to Admin")
+                }
+                androidx.compose.material3.OutlinedButton(
+                    onClick = onSignOut,
+                    modifier = Modifier.testTag("blocked_sign_out_button")
+                ) {
+                    Text("Sign Out")
                 }
             }
         }

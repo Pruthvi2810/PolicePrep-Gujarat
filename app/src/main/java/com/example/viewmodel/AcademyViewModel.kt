@@ -16,18 +16,27 @@ import com.example.data.AcademyRepository
 import com.example.data.AiSolverRepository
 import com.example.data.PaymentCallbackBridge
 import com.example.data.PaymentRepository
+import com.example.data.PaymentService
+import com.example.data.PlayBillingCatalogState
+import com.example.data.PlayBillingManager
+import com.example.data.PlayProductUnavailableException
+import com.example.data.PlayPurchaseEvent
 import com.example.data.RazorpayCheckoutOutcome
 import com.example.data.SeedCatalog
 import com.example.model.AcademyNotification
 import com.example.model.AdminAuthState
+import com.example.model.AdminDirectMessage
 import com.example.model.AdminPrivilegeCheck
+import com.example.model.AdminUserDetail
 import com.example.model.AiConversation
+import com.example.model.AppFeatureCatalog
 import com.example.model.AuditLog
 import com.example.model.CommunityMessage
 import com.example.model.ExamQuestion
 import com.example.model.ExamTestBundle
 import com.example.model.ExamTestRecord
 import com.example.model.FitnessLog
+import com.example.model.FirestoreSubscriptionPack
 import com.example.model.ForumReply
 import com.example.model.ForumThread
 import com.example.model.LeaderboardEntry
@@ -107,7 +116,8 @@ sealed interface CheckoutUiState {
     data object VerifyingPayment : CheckoutUiState
     data class Success(val planTitle: String, val paymentId: String) : CheckoutUiState
     data class Error(val message: String) : CheckoutUiState
-    data class ConfigurationRequired(val plan: SubscriptionPlan) : CheckoutUiState
+    data class ConfigurationRequired(val plan: SubscriptionPlan, val isPlayStoreFlow: Boolean = false) : CheckoutUiState
+    data class PlaySetupRequired(val plan: SubscriptionPlan, val detail: String) : CheckoutUiState
 }
 
 class AcademyViewModel(
@@ -120,7 +130,9 @@ class AcademyViewModel(
     val currentUserPhotoUrl: String = "",
     private val initialLocalAccount: LocalAccountProfile? = null,
     private val paymentRepository: PaymentRepository = PaymentRepository(),
-    private val offlineCache: OfflineResourceCache? = null
+    private val offlineCache: OfflineResourceCache? = null,
+    private val playBillingManager: PlayBillingManager? = null,
+    private val paymentService: PaymentService = PaymentService(paymentRepository)
 ) : ViewModel() {
 
     private val cacheScope: String = currentUserId?.takeIf { it.isNotBlank() }
@@ -521,6 +533,105 @@ class AcademyViewModel(
     private val isAuthorizedAdminSession: Boolean
         get() = _adminAuthState.value is AdminAuthState.Authorized
 
+    val subscriptionPacks: StateFlow<List<FirestoreSubscriptionPack>> =
+        if (repository != null && currentUserId != null) {
+            repository.observeSubscriptionPacks(currentUserId)
+                .catch { emit(emptyList()) }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                    initialValue = emptyList()
+                )
+        } else {
+            MutableStateFlow<List<FirestoreSubscriptionPack>>(emptyList()).asStateFlow()
+        }
+
+    val effectiveSubscriptionPlans: StateFlow<List<SubscriptionPlan>> =
+        subscriptionPacks.map { packs ->
+            val activePacks = packs.filter { it.active }
+            if (activePacks.isEmpty()) {
+                SeedCatalog.subscriptionPlans
+            } else {
+                val converted = activePacks.map { it.toSubscriptionPlan() }
+                val hasFree = converted.any { it.id.equals("free", ignoreCase = true) || it.priceInr == 0 }
+                if (hasFree) converted else listOf(SeedCatalog.subscriptionPlans.first()) + converted
+            }
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = SeedCatalog.subscriptionPlans
+        )
+
+    val activePackFeatures: StateFlow<Set<String>> =
+        combine(userProfile, subscriptionPacks, _adminAuthState) { profileState, packs, adminState ->
+            val profile = (profileState as? UiState.Success)?.data
+            AppFeatureCatalog.resolveActiveFeatures(
+                profile = profile,
+                packs = packs,
+                isAdmin = adminState is AdminAuthState.Authorized
+            )
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = emptySet()
+        )
+
+    val userDirectMessages: StateFlow<List<AdminDirectMessage>> =
+        if (repository != null && currentUserId != null) {
+            repository.observeAdminDirectMessages(currentUserId, currentUserId)
+                .catch { emit(emptyList()) }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                    initialValue = emptyList()
+                )
+        } else {
+            MutableStateFlow<List<AdminDirectMessage>>(emptyList()).asStateFlow()
+        }
+
+    val unreadDirectMessagesCount: StateFlow<Int> =
+        userDirectMessages.map { list ->
+            list.count { it.senderRole == "admin" && !it.readByUser }
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = 0
+        )
+
+    private val _adminUsers = MutableStateFlow<List<UserProfile>>(emptyList())
+    val adminUsers: StateFlow<List<UserProfile>> = _adminUsers.asStateFlow()
+
+    private val _isLoadingAdminUsers = MutableStateFlow(false)
+    val isLoadingAdminUsers: StateFlow<Boolean> = _isLoadingAdminUsers.asStateFlow()
+
+    private val _selectedAdminUserId = MutableStateFlow<String?>(null)
+    private val _selectedAdminUserDetail = MutableStateFlow<AdminUserDetail?>(null)
+    val selectedAdminUserDetail: StateFlow<AdminUserDetail?> = _selectedAdminUserDetail.asStateFlow()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val selectedAdminUserMessages: StateFlow<List<AdminDirectMessage>> =
+        if (repository != null && currentUserId != null) {
+            _selectedAdminUserId.flatMapLatest { targetUid ->
+                if (targetUid.isNullOrBlank()) flowOf(emptyList())
+                else repository.observeAdminDirectMessages(targetUid, currentUserId).catch { emit(emptyList()) }
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = emptyList()
+            )
+        } else {
+            MutableStateFlow<List<AdminDirectMessage>>(emptyList()).asStateFlow()
+        }
+
+    private val _adminAllTests = MutableStateFlow<List<ExamTestRecord>>(emptyList())
+    val adminAllTests: StateFlow<List<ExamTestRecord>> = _adminAllTests.asStateFlow()
+
+    private val _adminSelectedTestQuestions = MutableStateFlow<List<ExamQuestion>>(emptyList())
+    val adminSelectedTestQuestions: StateFlow<List<ExamQuestion>> = _adminSelectedTestQuestions.asStateFlow()
+
+    private val _isLoadingAdminTestQuestions = MutableStateFlow(false)
+    val isLoadingAdminTestQuestions: StateFlow<Boolean> = _isLoadingAdminTestQuestions.asStateFlow()
+
     private val _isSavingProfile = MutableStateFlow(false)
     val isSavingProfile: StateFlow<Boolean> = _isSavingProfile.asStateFlow()
 
@@ -528,10 +639,19 @@ class AcademyViewModel(
     val checkoutState: StateFlow<CheckoutUiState> = _checkoutState.asStateFlow()
 
     val isPaymentGatewayConfigured: Boolean
-        get() = paymentRepository.isGatewayConfigured()
+        get() = paymentService.isConfigured()
+
+    val isBackendConfigured: Boolean
+        get() = paymentService.isBackendConfigured()
+
+    val playCatalogState: StateFlow<PlayBillingCatalogState> =
+        playBillingManager?.catalogState ?: MutableStateFlow(
+            PlayBillingCatalogState(statusMessage = "Google Play Billing available on signed-in mobile devices.")
+        ).asStateFlow()
 
     private var activeCheckoutOrderId: String? = null
     private var activeCheckoutPlan: SubscriptionPlan? = null
+    private val verifiedPlayTokensInSession = mutableSetOf<String>()
 
     init {
         if (repository != null && currentUserId != null) {
@@ -578,6 +698,14 @@ class AcademyViewModel(
         viewModelScope.launch {
             PaymentCallbackBridge.outcomes.collect { outcome ->
                 handleRazorpayOutcome(outcome)
+            }
+        }
+        if (playBillingManager != null && repository != null && currentUserId != null) {
+            playBillingManager.connectAndLoadProducts()
+            viewModelScope.launch {
+                playBillingManager.purchaseEvents.collect { event ->
+                    handlePlayPurchaseEvent(event)
+                }
             }
         }
     }
@@ -773,16 +901,55 @@ class AcademyViewModel(
     }
 
     // --- ONLINE EXAMINATION ENGINE ---
+    fun canAccessTest(meta: ExamTestRecord): Boolean {
+        if (!meta.premium || isAuthorizedAdminSession) return true
+        val profile = (userProfile.value as? UiState.Success)?.data ?: return false
+        if (profile.isCurrentlyBlocked()) return false
+        if (profile.grantedTestIds.contains(meta.id)) return true
+        val features = activePackFeatures.value
+        return when (meta.category) {
+            "TOPIC" -> AppFeatureCatalog.FEATURE_TOPIC_DRILLS in features ||
+                AppFeatureCatalog.FEATURE_ALL_MOCK_TESTS in features
+            else -> AppFeatureCatalog.FEATURE_ALL_MOCK_TESTS in features
+        }
+    }
+
     fun startTest(bundle: ExamTestBundle) {
         val currentProfile = (userProfile.value as? UiState.Success)?.data
-        val isPaidOrAdmin = isAuthorizedAdminSession ||
-            (currentProfile != null && currentProfile.subscriptionTier != "free")
-        if (bundle.meta.premium && !isPaidOrAdmin) {
-            _actionBanner.value = "Upgrade to Cadet Pro to unlock premium mock tests."
+        if (currentProfile?.isCurrentlyBlocked() == true && !isAuthorizedAdminSession) {
+            _actionBanner.value = "Account access is temporarily restricted. Contact Academy Admin."
+            return
+        }
+        if (!canAccessTest(bundle.meta)) {
+            _actionBanner.value = "Upgrade to a Pro plan or request manual Admin access to unlock this test."
             return
         }
         timerJob?.cancel()
+        val seedIds = rememberSeedIds()
+        val isCustomRemote = bundle.meta.id !in seedIds
         val totalSec = (bundle.meta.durationMinutes.coerceAtLeast(1L)) * 60L
+
+        if (repository != null && currentUserId != null && isCustomRemote) {
+            viewModelScope.launch {
+                val remoteResult = kotlinx.coroutines.withTimeoutOrNull(4500L) {
+                    repository.fetchTestQuestionsOnce(bundle.meta.id)
+                }
+                val resolvedQuestions = remoteResult?.getOrNull()?.takeIf { it.isNotEmpty() } ?: bundle.questions
+                launchExamSession(bundle.copy(questions = resolvedQuestions), totalSec, fetchInBackground = false)
+            }
+        } else {
+            launchExamSession(bundle, totalSec, fetchInBackground = repository != null && currentUserId != null)
+        }
+    }
+
+    private fun rememberSeedIds(): Set<String> =
+        SeedCatalog.demoTests.map { it.meta.id }.toSet()
+
+    private fun launchExamSession(
+        bundle: ExamTestBundle,
+        totalSec: Long,
+        fetchInBackground: Boolean
+    ) {
         val deadlineMs = System.currentTimeMillis() + totalSec * 1000L
         _activeExam.value = ActiveExamSession(
             sessionId = UUID.randomUUID().toString(),
@@ -794,7 +961,7 @@ class AcademyViewModel(
             totalDurationSeconds = totalSec,
             isSubmitting = false
         )
-        if (repository != null && currentUserId != null) {
+        if (fetchInBackground && repository != null && currentUserId != null) {
             viewModelScope.launch {
                 repository.fetchTestQuestionsOnce(bundle.meta.id).onSuccess { remoteQuestions ->
                     val current = _activeExam.value
@@ -1013,6 +1180,27 @@ class AcademyViewModel(
                     } else {
                         "Guest limit reached ($GUEST_MAX_AI_QUERIES free previews). Create an account or sign in with Google for more AI Doubt Solver queries."
                     }
+                )
+                return
+            }
+        } else {
+            val profile = (userProfile.value as? UiState.Success)?.data
+            val features = activePackFeatures.value
+            val isUnlimited = isAuthorizedAdminSession || (AppFeatureCatalog.FEATURE_UNLIMITED_AI in features)
+            val used = profile?.aiQueriesToday ?: 0L
+            if (!isUnlimited && used >= 5L) {
+                _aiSolverState.value = AiStreamState.Error(
+                    "Daily AI limit (5/day) reached. Subscribe to a pack with Unlimited AI Doubt Solver."
+                )
+                return
+            }
+            if (imageBitmap != null &&
+                profile?.isPaidSubscriber() == true &&
+                AppFeatureCatalog.FEATURE_PHOTO_OCR !in features &&
+                !isAuthorizedAdminSession
+            ) {
+                _aiSolverState.value = AiStreamState.Error(
+                    "Your current pack does not include Photo OCR solving. Upgrade to a Pro pack with Photo OCR."
                 )
                 return
             }
@@ -1473,6 +1661,40 @@ class AcademyViewModel(
         }
     }
 
+    // --- DIRECT STUDENT <-> ADMIN MESSAGING ---
+    fun markDirectMessagesRead() {
+        val repo = repository ?: return
+        val uid = currentUserId ?: return
+        val messages = userDirectMessages.value
+        if (messages.none { it.senderRole == "admin" && !it.readByUser }) return
+        viewModelScope.launch {
+            repo.markDirectMessagesReadByUser(uid, messages)
+        }
+    }
+
+    fun sendStudentReplyToAdmin(text: String) {
+        val repo = repository
+        val uid = currentUserId
+        if (repo == null || uid == null) {
+            _actionBanner.value = "Sign in with Google to message Academy Admin."
+            return
+        }
+        val senderName = (userProfile.value as? UiState.Success)?.data?.username
+            ?.takeIf { it.isNotBlank() }
+            ?: currentUserDisplayName.ifBlank { "Cadet" }
+        viewModelScope.launch {
+            val res = repo.sendAdminDirectMessage(
+                targetUserId = uid,
+                senderRole = "student",
+                senderName = senderName,
+                text = text
+            )
+            if (res.isFailure) {
+                _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to send message."
+            }
+        }
+    }
+
     // --- ADMIN ---
     fun loadAdminDashboardData() {
         if (!isAuthorizedAdminSession || repository == null) return
@@ -1480,6 +1702,222 @@ class AcademyViewModel(
             repository.adminFetchReports().onSuccess { _adminReports.value = it }
             repository.adminFetchAuditLogs().onSuccess { _adminAuditLogs.value = it }
             repository.adminFetchNotifications().onSuccess { _adminNotifications.value = it }
+            repository.adminFetchAllTests().onSuccess { _adminAllTests.value = it }
+        }
+        loadAdminUsers()
+    }
+
+    fun loadAdminUsers() {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            _isLoadingAdminUsers.value = true
+            repository.adminFetchAllUsers()
+                .onSuccess { list ->
+                    _adminUsers.value = list
+                    val selectedId = _selectedAdminUserDetail.value?.user?.userId
+                    if (!selectedId.isNullOrBlank()) {
+                        list.firstOrNull { it.userId == selectedId || it.id == selectedId }?.let { updated ->
+                            _selectedAdminUserDetail.value = _selectedAdminUserDetail.value?.copy(user = updated)
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _actionBanner.value = err.localizedMessage ?: "Failed to load users."
+                }
+            _isLoadingAdminUsers.value = false
+        }
+    }
+
+    fun selectAdminUser(user: UserProfile?) {
+        if (user == null || !isAuthorizedAdminSession || repository == null) {
+            _selectedAdminUserId.value = null
+            _selectedAdminUserDetail.value = null
+            return
+        }
+        val uid = user.userId.ifBlank { user.id }
+        _selectedAdminUserId.value = uid
+        _selectedAdminUserDetail.value = AdminUserDetail(user = user, isLoading = true)
+        viewModelScope.launch {
+            repository.adminFetchUserDetail(user)
+                .onSuccess { detail ->
+                    if (_selectedAdminUserId.value == uid) {
+                        _selectedAdminUserDetail.value = detail
+                    }
+                }
+                .onFailure { err ->
+                    if (_selectedAdminUserId.value == uid) {
+                        _selectedAdminUserDetail.value = AdminUserDetail(
+                            user = user,
+                            isLoading = false,
+                            errorMessage = err.localizedMessage ?: "Unable to load user activity logs."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun adminCreateUser(
+        username: String,
+        fullName: String,
+        email: String,
+        mobile: String,
+        targetExam: String,
+        district: String,
+        makePaid: Boolean,
+        tierId: String = "monthly"
+    ) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            val res = repository.adminCreateManagedUser(
+                username = username,
+                fullName = fullName,
+                email = email,
+                mobile = mobile,
+                targetExam = targetExam,
+                district = district,
+                makePaid = makePaid,
+                tierId = tierId
+            )
+            _actionBanner.value = if (res.isSuccess) {
+                "User '${username.trim()}' created successfully."
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "Failed to create user."
+            }
+            loadAdminUsers()
+            repository.adminFetchAuditLogs().onSuccess { _adminAuditLogs.value = it }
+        }
+    }
+
+    fun adminUpdateUserAccess(
+        targetUser: UserProfile,
+        subscriptionTier: String,
+        manualPaidAccess: Boolean,
+        grantedTestIds: List<String>,
+        accountStatus: String,
+        blockedUntilMs: Long,
+        blockReason: String
+    ) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            val res = repository.adminUpdateUserAccessAndStatus(
+                targetUser = targetUser,
+                subscriptionTier = subscriptionTier,
+                manualPaidAccess = manualPaidAccess,
+                grantedTestIds = grantedTestIds,
+                accountStatus = accountStatus,
+                blockedUntilMs = blockedUntilMs,
+                blockReason = blockReason
+            )
+            _actionBanner.value = if (res.isSuccess) {
+                "Updated access & status for @${targetUser.username}."
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "Failed to update user."
+            }
+            loadAdminUsers()
+            repository.adminFetchAuditLogs().onSuccess { _adminAuditLogs.value = it }
+        }
+    }
+
+    fun adminDeleteUser(user: UserProfile) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        val uid = user.userId.ifBlank { user.id }
+        viewModelScope.launch {
+            val res = repository.adminDeleteUser(uid, user.username)
+            if (res.isSuccess) {
+                if (_selectedAdminUserId.value == uid) {
+                    selectAdminUser(null)
+                }
+                _actionBanner.value = "User @${user.username} deleted."
+                loadAdminUsers()
+                repository.adminFetchAuditLogs().onSuccess { _adminAuditLogs.value = it }
+            } else {
+                _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to delete user."
+            }
+        }
+    }
+
+    fun adminSendMessageToUser(userId: String, text: String) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        val adminName = (userProfile.value as? UiState.Success)?.data?.username
+            ?.takeIf { it.isNotBlank() }
+            ?: currentUserDisplayName.ifBlank { "Super Admin" }
+        viewModelScope.launch {
+            val res = repository.sendAdminDirectMessage(
+                targetUserId = userId,
+                senderRole = "admin",
+                senderName = adminName,
+                text = text
+            )
+            if (res.isFailure) {
+                _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to send message."
+            }
+        }
+    }
+
+    fun adminSaveSubscriptionPack(pack: FirestoreSubscriptionPack) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            val res = repository.adminUpsertSubscriptionPack(pack)
+            _actionBanner.value = if (res.isSuccess) {
+                "Subscription pack '${pack.nameEn}' saved & applied app-wide!"
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "Failed to save pack."
+            }
+            repository.adminFetchAuditLogs().onSuccess { _adminAuditLogs.value = it }
+        }
+    }
+
+    fun adminDeleteSubscriptionPack(packId: String) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            val res = repository.adminDeleteSubscriptionPack(packId)
+            _actionBanner.value = if (res.isSuccess) {
+                "Subscription pack removed."
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "Failed to delete pack."
+            }
+            repository.adminFetchAuditLogs().onSuccess { _adminAuditLogs.value = it }
+        }
+    }
+
+    fun adminImportDefaultSubscriptionPacks() {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            SeedCatalog.subscriptionPlans.filter { it.priceInr > 0 }.forEach { plan ->
+                val features = when (plan.id) {
+                    "monthly" -> listOf(
+                        AppFeatureCatalog.FEATURE_ALL_MOCK_TESTS,
+                        AppFeatureCatalog.FEATURE_TOPIC_DRILLS,
+                        AppFeatureCatalog.FEATURE_UNLIMITED_AI,
+                        AppFeatureCatalog.FEATURE_PHOTO_OCR,
+                        AppFeatureCatalog.FEATURE_SOLUTION_MEDIA,
+                        AppFeatureCatalog.FEATURE_FULL_LEADERBOARD
+                    )
+                    else -> AppFeatureCatalog.allFeatureKeys.toList()
+                }
+                val days = when (plan.id) {
+                    "monthly" -> 30
+                    "quarterly" -> 90
+                    else -> 365
+                }
+                repository.adminUpsertSubscriptionPack(
+                    FirestoreSubscriptionPack(
+                        id = plan.id,
+                        nameEn = plan.nameEn,
+                        nameGu = plan.nameGu,
+                        priceInr = plan.priceInr,
+                        originalPriceInr = plan.originalPriceInr,
+                        durationDays = days,
+                        durationLabel = plan.durationLabel,
+                        badge = plan.badge.orEmpty(),
+                        featureKeys = features,
+                        customFeatures = plan.features,
+                        active = true,
+                        playProductId = plan.playProductId
+                    )
+                )
+            }
+            _actionBanner.value = "Default Academy packs imported to Firestore for live editing."
         }
     }
 
@@ -1528,6 +1966,50 @@ class AcademyViewModel(
             )
             _actionBanner.value = if (res.isSuccess) "Test & ${demoQuestions.size} questions published to Firestore." else res.exceptionOrNull()?.localizedMessage
             loadAdminDashboardData()
+        }
+    }
+
+    fun adminPublishCustomTest(
+        testMeta: ExamTestRecord,
+        questions: List<ExamQuestion>
+    ) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            val res = repository.adminPublishTest(testMeta, questions)
+            _actionBanner.value = if (res.isSuccess) {
+                "Published '${testMeta.title}' with ${questions.size} questions!"
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "Failed to publish test series."
+            }
+            loadAdminDashboardData()
+        }
+    }
+
+    fun adminLoadTestQuestionsForEdit(testId: String) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            _isLoadingAdminTestQuestions.value = true
+            repository.adminFetchTestQuestions(testId)
+                .onSuccess { list -> _adminSelectedTestQuestions.value = list }
+                .onFailure { err ->
+                    _actionBanner.value = err.localizedMessage ?: "Failed to load questions."
+                }
+            _isLoadingAdminTestQuestions.value = false
+        }
+    }
+
+    fun adminSaveQuestionAndSolution(testId: String, question: ExamQuestion) {
+        if (!isAuthorizedAdminSession || repository == null) return
+        viewModelScope.launch {
+            val res = repository.adminUpdateQuestionAndSolution(testId, question)
+            if (res.isSuccess) {
+                _actionBanner.value = "Question ${question.orderIndex + 1} & solution media saved!"
+                adminLoadTestQuestionsForEdit(testId)
+                repository.adminFetchAllTests().onSuccess { _adminAllTests.value = it }
+                repository.adminFetchAuditLogs().onSuccess { _adminAuditLogs.value = it }
+            } else {
+                _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to save solution."
+            }
         }
     }
 
@@ -1628,7 +2110,7 @@ class AcademyViewModel(
             )
             return
         }
-        if (!paymentRepository.isGatewayConfigured()) {
+        if (!paymentService.isConfigured()) {
             _checkoutState.value = CheckoutUiState.ConfigurationRequired(plan)
             return
         }
@@ -1640,42 +2122,34 @@ class AcademyViewModel(
         }
         viewModelScope.launch {
             _checkoutState.value = CheckoutUiState.CreatingOrder(plan)
-            val orderResult = paymentRepository.createServerOrder(plan)
-            orderResult.onFailure { err ->
+            val privateData = (userPrivateInfo.value as? UiState.Success)?.data
+            val profileData = (userProfile.value as? UiState.Success)?.data
+            val email = privateData?.email?.takeIf { it.isNotBlank() } ?: currentUserEmail
+            val phone = privateData?.mobileNumber.orEmpty()
+            val name = privateData?.fullName?.takeIf { it.isNotBlank() }
+                ?: profileData?.username?.takeIf { it.isNotBlank() }
+                ?: currentUserDisplayName
+
+            val launchResult = paymentService.initiateCheckout(
+                activity = activity,
+                plan = plan,
+                userEmail = email,
+                userPhone = phone,
+                userName = name
+            )
+            launchResult.onFailure { err ->
+                activeCheckoutOrderId = null
+                activeCheckoutPlan = null
                 _checkoutState.value = CheckoutUiState.Error(
-                    err.localizedMessage ?: "Failed to create Razorpay order."
+                    err.localizedMessage ?: "Unable to open Razorpay payment sheet."
                 )
             }.onSuccess { order ->
                 activeCheckoutOrderId = order.orderId
                 activeCheckoutPlan = plan
-                val privateData = (userPrivateInfo.value as? UiState.Success)?.data
-                val profileData = (userProfile.value as? UiState.Success)?.data
-                val email = privateData?.email?.takeIf { it.isNotBlank() } ?: currentUserEmail
-                val phone = privateData?.mobileNumber.orEmpty()
-                val name = privateData?.fullName?.takeIf { it.isNotBlank() }
-                    ?: profileData?.username?.takeIf { it.isNotBlank() }
-                    ?: currentUserDisplayName
-
-                val launchResult = paymentRepository.launchRazorpaySheet(
-                    activity = activity,
-                    order = order,
-                    userEmail = email,
-                    userPhone = phone,
-                    userName = name
+                _checkoutState.value = CheckoutUiState.AwaitingPayment(
+                    plan = plan,
+                    orderId = order.orderId
                 )
-                if (launchResult.isFailure) {
-                    activeCheckoutOrderId = null
-                    activeCheckoutPlan = null
-                    _checkoutState.value = CheckoutUiState.Error(
-                        launchResult.exceptionOrNull()?.localizedMessage
-                            ?: "Unable to open Razorpay payment sheet."
-                    )
-                } else {
-                    _checkoutState.value = CheckoutUiState.AwaitingPayment(
-                        plan = plan,
-                        orderId = order.orderId
-                    )
-                }
             }
         }
     }
@@ -1683,25 +2157,20 @@ class AcademyViewModel(
     private fun handleRazorpayOutcome(outcome: RazorpayCheckoutOutcome) {
         when (outcome) {
             is RazorpayCheckoutOutcome.Success -> {
-                val orderId = outcome.orderId.ifBlank { activeCheckoutOrderId.orEmpty() }
+                val expectedOrderId = activeCheckoutOrderId
+                val orderId = outcome.orderId.ifBlank { expectedOrderId.orEmpty() }
                 val planTitle = activeCheckoutPlan?.nameEn ?: "Pro Subscription"
                 activeCheckoutOrderId = null
                 activeCheckoutPlan = null
 
-                if (orderId.isBlank() || outcome.paymentId.isBlank() || outcome.signature.isBlank()) {
-                    _checkoutState.value = CheckoutUiState.Error(
-                        "Incomplete payment response from Razorpay. If funds were debited, wait for webhook sync."
-                    )
-                    return
-                }
-
                 viewModelScope.launch {
                     _checkoutState.value = CheckoutUiState.VerifyingPayment
                     repository?.markOrderPendingVerification(orderId, outcome.paymentId)
-                    val verifyResult = paymentRepository.verifyPaymentWithServer(
+                    val verifyResult = paymentService.verifyPaymentSuccess(
                         orderId = orderId,
                         paymentId = outcome.paymentId,
-                        signature = outcome.signature
+                        signature = outcome.signature,
+                        expectedOrderId = expectedOrderId
                     )
                     verifyResult.onSuccess { res ->
                         if (res.verified) {
@@ -1739,7 +2208,144 @@ class AcademyViewModel(
         }
     }
 
+    // --- GOOGLE PLAY BILLING ---
+    fun startGooglePlayCheckout(activity: Activity?, plan: SubscriptionPlan) {
+        if (plan.priceInr <= 0 || plan.playProductId.isBlank()) return
+        if (currentUserId == null || repository == null || isGuestMode || isLocalAccountMode) {
+            _checkoutState.value = CheckoutUiState.Error(
+                "Please sign in with Google before purchasing a Google Play subscription."
+            )
+            return
+        }
+        if (playBillingManager == null || activity == null) {
+            _checkoutState.value = CheckoutUiState.Error(
+                "Google Play Billing is unavailable in this session."
+            )
+            return
+        }
+        val launchResult = playBillingManager.launchSubscriptionFlow(
+            activity = activity,
+            plan = plan,
+            firebaseUid = currentUserId
+        )
+        launchResult.onFailure { err ->
+            when (err) {
+                is PlayProductUnavailableException -> {
+                    _checkoutState.value = CheckoutUiState.PlaySetupRequired(
+                        plan = err.plan,
+                        detail = err.message ?: "Play Console subscription product not active yet."
+                    )
+                }
+                else -> {
+                    _checkoutState.value = CheckoutUiState.Error(
+                        err.localizedMessage ?: "Unable to start Google Play checkout."
+                    )
+                }
+            }
+        }
+    }
+
+    fun restoreGooglePlayPurchases(userInitiated: Boolean = true) {
+        if (currentUserId == null || repository == null || isGuestMode || isLocalAccountMode) {
+            if (userInitiated) {
+                _actionBanner.value = "Sign in with Google to restore Play Store purchases."
+            }
+            return
+        }
+        playBillingManager?.queryActivePurchases(userInitiated = userInitiated)
+    }
+
+    private fun handlePlayPurchaseEvent(event: PlayPurchaseEvent) {
+        when (event) {
+            is PlayPurchaseEvent.Purchased -> {
+                val purchase = event.purchase
+                val productId = purchase.products.firstOrNull().orEmpty()
+                val livePlans = effectiveSubscriptionPlans.value
+                val plan = livePlans.firstOrNull { it.playProductId == productId }
+                    ?: SeedCatalog.subscriptionPlans.firstOrNull { it.playProductId == productId }
+                    ?: livePlans.firstOrNull { it.priceInr > 0 }
+                    ?: return
+
+                if (purchase.purchaseToken in verifiedPlayTokensInSession && !event.userInitiatedRestore) {
+                    return
+                }
+                if (!event.userInitiatedRestore && purchase.isAcknowledged &&
+                    (userProfile.value as? UiState.Success)?.data?.subscriptionTier == plan.id
+                ) {
+                    return
+                }
+
+                if (!paymentRepository.isBackendConfigured()) {
+                    _checkoutState.value = CheckoutUiState.ConfigurationRequired(
+                        plan = plan,
+                        isPlayStoreFlow = true
+                    )
+                    return
+                }
+
+                viewModelScope.launch {
+                    _checkoutState.value = CheckoutUiState.VerifyingPayment
+                    val verifyResult = paymentRepository.verifyPlaySubscription(
+                        planId = plan.id,
+                        productId = productId.ifBlank { plan.playProductId },
+                        purchaseToken = purchase.purchaseToken,
+                        orderId = purchase.orderId.orEmpty()
+                    )
+                    verifyResult.onSuccess { res ->
+                        if (res.verified) {
+                            verifiedPlayTokensInSession.add(purchase.purchaseToken)
+                            playBillingManager?.acknowledgePurchaseIfNeeded(purchase)
+                            _checkoutState.value = CheckoutUiState.Success(
+                                planTitle = plan.nameEn,
+                                paymentId = res.orderId.ifBlank { purchase.orderId.orEmpty() }
+                            )
+                            _actionBanner.value = "${plan.nameEn} activated via Google Play!"
+                        } else {
+                            _checkoutState.value = CheckoutUiState.Error(
+                                "Google Play purchase could not be verified."
+                            )
+                        }
+                    }.onFailure { err ->
+                        _checkoutState.value = CheckoutUiState.Error(
+                            err.localizedMessage ?: "Failed to verify Google Play purchase."
+                        )
+                    }
+                }
+            }
+
+            is PlayPurchaseEvent.Pending -> {
+                _checkoutState.value = CheckoutUiState.Error(
+                    "Payment is pending confirmation from Google Play (e.g., UPI or bank processing). Your Pro plan will unlock automatically once confirmed."
+                )
+            }
+
+            PlayPurchaseEvent.Cancelled -> {
+                if (_checkoutState.value is CheckoutUiState.AwaitingPayment ||
+                    _checkoutState.value is CheckoutUiState.CreatingOrder
+                ) {
+                    _checkoutState.value = CheckoutUiState.Idle
+                }
+                _actionBanner.value = "Google Play checkout cancelled."
+            }
+
+            is PlayPurchaseEvent.NoActivePurchases -> {
+                if (event.userInitiated) {
+                    _actionBanner.value = "No active Google Play subscriptions found for this account."
+                }
+            }
+
+            is PlayPurchaseEvent.Error -> {
+                _checkoutState.value = CheckoutUiState.Error(event.message)
+            }
+        }
+    }
+
     fun dismissCheckoutState() {
         _checkoutState.value = CheckoutUiState.Idle
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        playBillingManager?.destroy()
     }
 }

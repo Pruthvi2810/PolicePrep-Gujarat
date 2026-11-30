@@ -1,13 +1,11 @@
 package com.example.data
 
-import android.app.Activity
 import android.util.Log
 import com.example.BuildConfig
 import com.example.model.SubscriptionPlan
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
-import com.razorpay.Checkout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -35,6 +33,12 @@ data class VerifiedRazorpayResult(
     val paymentId: String
 )
 
+data class VerifiedPlayResult(
+    val verified: Boolean,
+    val planId: String,
+    val orderId: String
+)
+
 class PaymentRepository(
     private val auth: FirebaseAuth = Firebase.auth,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -51,8 +55,11 @@ class PaymentRepository(
     val backendBaseUrl: String
         get() = BuildConfig.PAYMENT_BACKEND_URL.trim().trimEnd('/')
 
+    fun isBackendConfigured(): Boolean =
+        backendBaseUrl.startsWith("https://")
+
     fun isGatewayConfigured(): Boolean =
-        razorpayKeyId.startsWith("rzp_") && backendBaseUrl.startsWith("https://")
+        razorpayKeyId.startsWith("rzp_") && isBackendConfigured()
 
     private suspend fun requireFirebaseIdToken(): String {
         val user = auth.currentUser
@@ -115,44 +122,6 @@ class PaymentRepository(
         }
     }
 
-    fun launchRazorpaySheet(
-        activity: Activity,
-        order: CreatedRazorpayOrder,
-        userEmail: String,
-        userPhone: String,
-        userName: String
-    ): Result<Unit> {
-        return try {
-            val checkout = Checkout()
-            checkout.setKeyID(order.keyId)
-
-            val options = JSONObject().apply {
-                put("name", "Gujarat Police Academy")
-                put("description", "${order.plan.nameEn} (${order.plan.durationLabel})")
-                put("order_id", order.orderId)
-                put("currency", order.currency)
-                put("amount", order.amountPaise)
-                put("theme", JSONObject().apply {
-                    put("color", "#FF7A00")
-                })
-                put("prefill", JSONObject().apply {
-                    if (userEmail.isNotBlank()) put("email", userEmail.take(120))
-                    if (userPhone.isNotBlank()) put("contact", userPhone.take(20))
-                    if (userName.isNotBlank()) put("name", userName.take(80))
-                })
-                put("notes", JSONObject().apply {
-                    put("planId", order.plan.id)
-                    auth.currentUser?.uid?.let { put("uid", it) }
-                })
-            }
-            checkout.open(activity, options)
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Log.e(PAYMENT_TAG, "Failed to open Razorpay checkout sheet", e)
-            Result.failure(e)
-        }
-    }
-
     suspend fun verifyPaymentWithServer(
         orderId: String,
         paymentId: String,
@@ -199,6 +168,61 @@ class PaymentRepository(
             )
         } catch (e: Exception) {
             Log.e(PAYMENT_TAG, "Failed to verify Razorpay payment on server", e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun verifyPlaySubscription(
+        planId: String,
+        productId: String,
+        purchaseToken: String,
+        orderId: String
+    ): Result<VerifiedPlayResult> {
+        if (!isBackendConfigured()) {
+            return Result.failure(
+                IllegalStateException(
+                    "Set HTTPS PAYMENT_BACKEND_URL in AI Studio Secrets and deploy Cloud Functions to verify Google Play purchases."
+                )
+            )
+        }
+        return try {
+            val idToken = requireFirebaseIdToken()
+            val payload = JSONObject().apply {
+                put("planId", planId)
+                put("productId", productId)
+                put("purchaseToken", purchaseToken)
+                put("orderId", orderId)
+            }
+            val request = Request.Builder()
+                .url("$backendBaseUrl/verifyPlaySubscription")
+                .addHeader("Authorization", "Bearer $idToken")
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+
+            val responseBody = withContext(Dispatchers.IO) {
+                httpClient.newCall(request).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val serverErr = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                        throw IllegalStateException(
+                            serverErr?.takeIf { it.isNotBlank() }
+                                ?: "Play purchase verification failed (HTTP ${resp.code})"
+                        )
+                    }
+                    raw
+                }
+            }
+
+            val parsed = JSONObject(responseBody)
+            Result.success(
+                VerifiedPlayResult(
+                    verified = parsed.optBoolean("verified", false),
+                    planId = parsed.optString("planId", planId),
+                    orderId = parsed.optString("orderId", orderId)
+                )
+            )
+        } catch (e: Exception) {
+            Log.e(PAYMENT_TAG, "Failed to verify Google Play subscription on server", e)
             Result.failure(e)
         }
     }
