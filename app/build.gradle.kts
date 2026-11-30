@@ -141,3 +141,103 @@ dependencies {
   // "ksp"(libs.androidx.room.compiler)
   // "ksp"(libs.moshi.kotlin.codegen)
 }
+
+val verifyReleaseEnv =
+    tasks.register("verifyReleaseEnv") {
+      group = "verification"
+      description =
+          "Verifies required environment variables and keystore file for signed release builds."
+
+      val storePasswordProvider = providers.environmentVariable("STORE_PASSWORD")
+      val keyPasswordProvider = providers.environmentVariable("KEY_PASSWORD")
+      val keystorePathProvider = providers.environmentVariable("KEYSTORE_PATH")
+      val defaultKeystoreFile =
+          rootProject.layout.projectDirectory.file("my-upload-key.jks").asFile
+      val envFile = rootProject.layout.projectDirectory.file(".env").asFile
+      val envExampleFile = rootProject.layout.projectDirectory.file(".env.example").asFile
+      val googleServicesFile = layout.projectDirectory.file("google-services.json").asFile
+
+      doLast {
+        val storePassword = storePasswordProvider.orNull
+        val keyPassword = keyPasswordProvider.orNull
+        val explicitKeystorePath = keystorePathProvider.orNull?.takeIf { it.isNotBlank() }
+        val resolvedKeystore =
+            if (explicitKeystorePath != null) File(explicitKeystorePath) else defaultKeystoreFile
+
+        val missing = mutableListOf<String>()
+
+        println("=== Release Build Environment Check ===")
+        if (storePassword.isNullOrBlank()) {
+          println("[MISSING] STORE_PASSWORD : not set or blank")
+          missing += "STORE_PASSWORD (keystore password)"
+        } else {
+          println("[OK]      STORE_PASSWORD : set (length=${storePassword.length})")
+        }
+
+        if (keyPassword.isNullOrBlank()) {
+          println("[MISSING] KEY_PASSWORD   : not set or blank")
+          missing += "KEY_PASSWORD (key password for alias 'upload')"
+        } else {
+          println("[OK]      KEY_PASSWORD   : set (length=${keyPassword.length})")
+        }
+
+        val keystoreSource =
+            if (explicitKeystorePath != null) "KEYSTORE_PATH env var"
+            else "default (${defaultKeystoreFile.absolutePath})"
+        if (!resolvedKeystore.isFile) {
+          println(
+              "[MISSING] Keystore file  : ${resolvedKeystore.absolutePath} (from $keystoreSource)"
+          )
+          missing +=
+              "Keystore file at '${resolvedKeystore.absolutePath}' (set KEYSTORE_PATH or place my-upload-key.jks in project root)"
+        } else {
+          println(
+              "[OK]      Keystore file  : ${resolvedKeystore.absolutePath} (from $keystoreSource)"
+          )
+        }
+
+        println(
+            if (googleServicesFile.isFile) "[OK]      google-services.json : found"
+            else "[WARN]    google-services.json : missing in app/"
+        )
+        println(
+            when {
+              envFile.isFile -> "[OK]      Secrets config : using .env"
+              envExampleFile.isFile ->
+                  "[INFO]    Secrets config : .env not found, falling back to .env.example defaults"
+              else -> "[WARN]    Secrets config : neither .env nor .env.example found"
+            }
+        )
+
+        if (missing.isNotEmpty()) {
+          val help = buildString {
+            appendLine()
+            appendLine("Release signing configuration is incomplete. Missing:")
+            missing.forEach { appendLine("  - $it") }
+            appendLine()
+            appendLine("Note: app/build.gradle.kts requires keyAlias = \"upload\" inside the keystore.")
+            appendLine()
+            appendLine("Set the environment variables and retry:")
+            appendLine("  macOS / Linux / Git Bash:")
+            appendLine("    export KEYSTORE_PATH=\"\$PWD/my-upload-key.jks\"")
+            appendLine("    export STORE_PASSWORD=\"<your-store-password>\"")
+            appendLine("    export KEY_PASSWORD=\"<your-key-password>\"")
+            appendLine("    gradle :app:assembleRelease")
+            appendLine()
+            appendLine("  Windows PowerShell:")
+            appendLine("    \$env:KEYSTORE_PATH = \"\$PWD\\my-upload-key.jks\"")
+            appendLine("    \$env:STORE_PASSWORD = \"<your-store-password>\"")
+            appendLine("    \$env:KEY_PASSWORD = \"<your-key-password>\"")
+            appendLine("    gradle :app:assembleRelease")
+          }
+          throw GradleException(help)
+        }
+
+        println("All required release signing environment variables are configured.")
+      }
+    }
+
+tasks.matching { it.name == "validateSigningRelease" }.configureEach {
+  dependsOn(verifyReleaseEnv)
+}
+

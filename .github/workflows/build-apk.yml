@@ -39,12 +39,17 @@ jobs:
           grep -qxF "84831b9409646a918e30573bab4c9c91346d8abd" "$SDK_DIR/licenses/android-sdk-preview-license" 2>/dev/null || echo "84831b9409646a918e30573bab4c9c91346d8abd" >> "$SDK_DIR/licenses/android-sdk-preview-license"
 
           SDKMGR="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
-          if [ -x "$SDKMGR" ]; then
+          if [ ! -x "$SDKMGR" ]; then
+            SDKMGR="$(find "$SDK_DIR" -maxdepth 4 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -n "$SDKMGR" ] && [ -x "$SDKMGR" ]; then
             set +o pipefail
             yes | "$SDKMGR" --sdk_root="$SDK_DIR" --licenses >/dev/null || true
             set -o pipefail
             "$SDKMGR" --sdk_root="$SDK_DIR" --install "platform-tools" "build-tools;36.0.0" "platforms;android-36"
-            "$SDKMGR" --sdk_root="$SDK_DIR" --install "platforms;android-36.1" || true
+            "$SDKMGR" --sdk_root="$SDK_DIR" --install "platforms;android-36.1" "build-tools;36.1.0" || true
+          else
+            echo "Warning: sdkmanager not found under $SDK_DIR"
           fi
 
       - name: Cache Gradle dependencies
@@ -68,7 +73,7 @@ jobs:
 
       - name: Build Debug APK with Gradle 9.3.1
         env:
-          GRADLE_OPTS: "-Xmx2560m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
+          GRADLE_OPTS: "-Xmx2048m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8"
         run: |
           curl -fsSL https://services.gradle.org/distributions/gradle-9.3.1-bin.zip -o /tmp/gradle.zip
           unzip -q /tmp/gradle.zip -d /tmp/gradle-dist
@@ -76,7 +81,7 @@ jobs:
             --no-daemon \
             --no-configuration-cache \
             --max-workers=2 \
-            -Dorg.gradle.jvmargs="-Xmx2560m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.jvmargs="-Xmx2048m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8" \
             --stacktrace
 
       - name: Upload APK Artifact
