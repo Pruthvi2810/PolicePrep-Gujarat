@@ -21,19 +21,41 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Configure preinstalled Android SDK and licenses
+      - name: Configure Android SDK and accept licenses
         run: |
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_DIR"
+          export ANDROID_SDK_ROOT="$SDK_DIR"
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           mkdir -p "$SDK_DIR/licenses"
-          printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e" > "$SDK_DIR/licenses/android-sdk-license"
-          printf "\n84831b9409646a918e30573bab4c9c91346d8abd" > "$SDK_DIR/licenses/android-sdk-preview-license"
+          for HASH in \
+            24333f8a63b6825ea9c5514f83c2829b004d1fee \
+            8933bad161af4178b1185d1a37fbf41ea5269c55 \
+            d56f5187479451eabf01fb78af6dfcb131a6481e \
+            601085b94cd77f0b54ff86406957099ebe79c4d6; do
+            grep -qxF "$HASH" "$SDK_DIR/licenses/android-sdk-license" 2>/dev/null || echo "$HASH" >> "$SDK_DIR/licenses/android-sdk-license"
+          done
+          grep -qxF "84831b9409646a918e30573bab4c9c91346d8abd" "$SDK_DIR/licenses/android-sdk-preview-license" 2>/dev/null || echo "84831b9409646a918e30573bab4c9c91346d8abd" >> "$SDK_DIR/licenses/android-sdk-preview-license"
+
           SDKMGR="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
           if [ -x "$SDKMGR" ]; then
-            (yes || true) | "$SDKMGR" --licenses > /dev/null 2>&1 || true
-            "$SDKMGR" --install "platform-tools" "platforms;android-36.1" > /dev/null 2>&1 || "$SDKMGR" --install "platform-tools" "platforms;android-36" > /dev/null 2>&1 || true
+            set +o pipefail
+            yes | "$SDKMGR" --sdk_root="$SDK_DIR" --licenses >/dev/null || true
+            set -o pipefail
+            "$SDKMGR" --sdk_root="$SDK_DIR" --install "platform-tools" "build-tools;36.0.0" "platforms;android-36"
+            "$SDKMGR" --sdk_root="$SDK_DIR" --install "platforms;android-36.1" || true
           fi
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
 
       - name: Prepare debug keystore and env defaults
         run: |
@@ -45,10 +67,17 @@ jobs:
           fi
 
       - name: Build Debug APK with Gradle 9.3.1
+        env:
+          GRADLE_OPTS: "-Xmx2560m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
         run: |
           curl -fsSL https://services.gradle.org/distributions/gradle-9.3.1-bin.zip -o /tmp/gradle.zip
           unzip -q /tmp/gradle.zip -d /tmp/gradle-dist
-          /tmp/gradle-dist/gradle-9.3.1/bin/gradle :app:assembleDebug --no-daemon --stacktrace
+          /tmp/gradle-dist/gradle-9.3.1/bin/gradle :app:assembleDebug \
+            --no-daemon \
+            --no-configuration-cache \
+            --max-workers=2 \
+            -Dorg.gradle.jvmargs="-Xmx2560m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
+            --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
@@ -63,8 +92,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk PolicePrep-Gujarat.apk
-          gh release delete latest-apk -y --cleanup-tag || true
-          gh release create latest-apk PolicePrep-Gujarat.apk \
-            --title "PolicePrep Gujarat (Debug APK)" \
-            --notes "Direct APK download for Android installation." \
-            --prerelease
+          if gh release view latest-apk >/dev/null 2>&1; then
+            gh release upload latest-apk PolicePrep-Gujarat.apk --clobber
+          else
+            gh release create latest-apk PolicePrep-Gujarat.apk \
+              --title "PolicePrep Gujarat (Debug APK)" \
+              --notes "Direct APK download for Android installation." \
+              --prerelease
+          fi
